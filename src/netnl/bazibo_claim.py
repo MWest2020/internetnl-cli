@@ -259,11 +259,25 @@ def claim(conn: sqlite3.Connection, session_id: str, now: datetime) -> Claimed |
                 detail=f"txn={mail.safe_ref(session_id)} code_id={code_id}",
             )
             chosen = Claimed(code_id=code_id, created_at=created_at, new=True)
-        elif chosen is not None and primary is None:
-            # Only resends: tie the session to the resend's code.
+        elif primary is None:
+            # Only resends. A valid one: tie the session to its code (a late
+            # webhook mails that code). All revoked: an `undeliverable` row,
+            # which the webhook skips, so it never mails a fresh code either.
+            tie = chosen or next(
+                Claimed(code_id=row["code_id"], created_at=row["created_at"], new=False)
+                for row in store.bazibo_session_rows(conn, session_id)
+                if row["code_id"] and resend_re.fullmatch(row["txn_id"])
+            )
             store.insert_bazibo_issuance(
-                conn, txn_id=session_id, code_id=chosen.code_id, state=store.BAZIBO_SHOWN,
-                attempts=0, created_at=chosen.created_at, updated_at=now_iso,
+                conn, txn_id=session_id, code_id=tie.code_id,
+                state=store.BAZIBO_SHOWN if chosen is not None else store.SUPPORTER_UNDELIVERABLE,
+                attempts=0, created_at=tie.created_at, updated_at=now_iso,
+            )
+            if chosen is not None:
+                store.watch_bazibo(conn, session_id, now_iso)
+            store.record_audit(
+                conn, at=now_iso, credential=None, event="bazibo-claim-tie",
+                detail=f"txn={mail.safe_ref(session_id)} code_id={tie.code_id}",
             )
         conn.execute("COMMIT")
     except Exception:

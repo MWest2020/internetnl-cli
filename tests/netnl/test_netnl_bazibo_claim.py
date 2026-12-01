@@ -580,3 +580,14 @@ def test_claim_and_webhook_in_threads_agree(c_env, fake_opener, recording_sender
         mailed = [_code_from_mail(m) for m in codes(recording_sender) if m.to == "ouder@example.org"]
         assert shown[0] == mailed[-1]
     assert len(codes(recording_sender)) == 8
+
+
+def test_only_revoked_resends_and_a_late_webhook_mail_no_fresh_code(c_client, c_conn, clock, recording_sender):
+    _row(c_conn, SID + "-resend1", "22" * 10, "2025-12-30T12:10:44+00:00")
+    store.revoke_bazibo_code(c_conn, "22" * 10, reason="manual", at="2025-12-31T00:00:00+00:00")
+    c_conn.commit()
+    assert claim(c_client).status_code == 410
+    assert store.find_bazibo_issuance(c_conn, SID)["state"] == "undeliverable"
+    post(c_client, clock, session_event(sid=SID))
+    assert codes(recording_sender) == []
+    assert claim(c_client).status_code == 410
