@@ -225,7 +225,9 @@ def response_headers(request: Request, settings: Settings) -> dict[str, str]:
         return {}
     headers = {"Cache-Control": "no-store", "Vary": "Origin"}
     origin = request.headers.get("origin")
-    if origin is not None and origin in bz.allowed_origins:
+    # Never on the claim page (`netnl.bazibo_claim`): it is a page a buyer
+    # opens, and no script on any origin may read a code off it.
+    if origin is not None and origin in bz.allowed_origins and request.url.path != "/bazibo/claim":
         headers["Access-Control-Allow-Origin"] = origin
     return headers
 

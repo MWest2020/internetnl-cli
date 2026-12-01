@@ -362,8 +362,11 @@ The Payment Link's after-completion redirects to the claim page with
   secret; it is in the buyer's browser after checkout, and Stripe's ids
   are unguessable.
 - **Abuse.** Per-IP limit (`NETNL_BAZIBO_CLAIM_PER_MINUTE`, 10) and a
-  global cap of 120 Stripe lookups a minute that no number of IP keys can
-  evict. The session id must match `cs_(live|test)_[A-Za-z0-9]{1,200}`
+  global cap of 120 Stripe lookups a minute for sessions without a code
+  yet, which no number of IP keys can evict; sessions that already have a
+  code (webhook first) are not charged to it. No new code is ever drawn
+  for a session that has codes, revoked or not. No CORS on this path.
+  Refunds are not detected (payment_status stays `paid`): revoke by hand. The session id must match `cs_(live|test)_[A-Za-z0-9]{1,200}`
   before Stripe is asked.
 - **The page.** Static HTML, no script; CSP `default-src 'none'` plus the
   inline stylesheet by hash; the QR is inline SVG.

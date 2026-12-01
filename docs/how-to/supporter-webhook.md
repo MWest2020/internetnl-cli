@@ -304,11 +304,19 @@ the only way the code reaches the buyer.
   that row over and mails the **same** code. A hand resend
   (`--ref <session>-resend1`) is the code the buyer got by mail, so the
   newest code of the session and its resends that is not revoked is shown.
-- No code for an unknown, foreign, malformed or unpaid session (unpaid: a
-  page that refreshes every 15 s), nor when every code of the session is
-  revoked (410). Stripe unreachable: 503 with `Retry-After`.
-- Per client IP `NETNL_BAZIBO_CLAIM_PER_MINUTE` (10) requests a minute, and
-  at most 120 Stripe lookups a minute in total; then 429.
+- No code for an unknown, foreign, expired, malformed or unpaid session
+  (complete but not settled yet: a page that refreshes every 15 s), nor
+  when the session's codes are all revoked (410; a revoked code is never
+  replaced by a fresh one here). Stripe unreachable or the database
+  locked: 503 with `Retry-After`.
+- Per client IP `NETNL_BAZIBO_CLAIM_PER_MINUTE` (10) requests a minute.
+  Sessions that have no code yet also share a cap of 120 Stripe lookups a
+  minute; a session that already has one (the webhook came first) is not
+  charged to it, so random ids cannot crowd out buyers.
+- A refund does not change `payment_status`: revoke the code id by hand
+  (`netnl-admin bazibo revoke <code_id>`), or the page keeps showing it.
+- No CORS header on this path, and the key must be restricted
+  (`sk_live_…` is refused at startup).
 - Every reply is `Cache-Control: no-store`, `X-Robots-Tag: noindex`, with a
   CSP that allows only the page's own inline stylesheet (by hash): no
   script, no external resource. Logs carry the outcome, the session id and

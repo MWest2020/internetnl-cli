@@ -118,8 +118,9 @@ def urllib_fetch(api_key: str, session_id: str) -> dict:
 
 
 def check_session(session: object, *, session_id: str, bz: BaziboSettings) -> str:
-    """`"paid"`, `"unpaid"` (ours, but no money in yet) or `"foreign"`
-    (not a Bazibo purchase of this account and mode)."""
+    """`"paid"`; `"pending"` (ours, complete, the money not yet in: an
+    async method); `"unpaid"` (ours, checkout not finished); `"foreign"`
+    (not a Bazibo purchase of this account and mode, or expired)."""
     if not isinstance(session, dict):
         return "foreign"
     if session.get("object") != "checkout.session" or session.get("id") != session_id:
@@ -141,8 +142,13 @@ def check_session(session: object, *, session_id: str, bz: BaziboSettings) -> st
         ]
         if bz.stripe_price_id not in prices:
             return "foreign"
-    if session.get("status") != "complete" or session.get("payment_status") != "paid":
-        return "unpaid"
+    status = session.get("status")
+    if status == "expired":
+        return "foreign"
+    if status != "complete" or session.get("payment_status") != "paid":
+        # `open` (checkout not finished) or complete but not yet settled
+        # (an async method): no code; only the latter refreshes.
+        return "pending" if status == "complete" else "unpaid"
     return "paid"
 
 
@@ -206,29 +212,37 @@ class Claimed:
 
 
 def claim(conn: sqlite3.Connection, session_id: str, now: datetime) -> Claimed | None:
-    """The code id to show for a paid session, or `None` when every code
-    the session ever had is revoked. One `BEGIN IMMEDIATE` step, so a
+    """The code id to show for a paid session, or `None` when the session
+    has codes and every one is revoked. One `BEGIN IMMEDIATE` step, so a
     concurrent webhook or a second claim sees the row this one writes and
     never draws a second code id for the session.
 
-    The newest code that is not revoked among the session's own row and
-    its hand resends wins; a new code id is drawn only when there is none
-    at all (no row yet, or an `undeliverable` row without one)."""
+    - The newest code that is not revoked among the session's own row and
+      its hand resends wins.
+    - A new code id is drawn only when the session has no code at all: no
+      row, or only an `undeliverable` row without one. A revoked code is
+      never replaced by a fresh one here.
+    - A resend without the session's own row (a hand issue before any
+      webhook) gets a `shown` row with the resend's code id and issued day,
+      so a late webhook mails that same code, not a second one."""
     now_iso = store.utcnow_iso(lambda: now)
     resend_re = re.compile(re.escape(session_id) + r"-resend[0-9]+")
     conn.execute("BEGIN IMMEDIATE")
     try:
         primary = None
         chosen = None
+        any_code = False
         for row in store.bazibo_session_rows(conn, session_id):
             if row["txn_id"] == session_id:
                 primary = row
             elif not resend_re.fullmatch(row["txn_id"]):
                 continue
-            if chosen is None and row["code_id"] and store.bazibo_revocation(conn, row["code_id"]) is None:
-                chosen = Claimed(code_id=row["code_id"], created_at=row["created_at"], new=False)
+            if row["code_id"]:
+                any_code = True
+                if chosen is None and store.bazibo_revocation(conn, row["code_id"]) is None:
+                    chosen = Claimed(code_id=row["code_id"], created_at=row["created_at"], new=False)
 
-        if chosen is None and (primary is None or not primary["code_id"]):
+        if chosen is None and not any_code:
             code_id = bazibo.new_code_id().hex()
             if primary is None:
                 store.insert_bazibo_issuance(
@@ -245,11 +259,36 @@ def claim(conn: sqlite3.Connection, session_id: str, now: datetime) -> Claimed |
                 detail=f"txn={mail.safe_ref(session_id)} code_id={code_id}",
             )
             chosen = Claimed(code_id=code_id, created_at=created_at, new=True)
+        elif chosen is not None and primary is None:
+            # Only resends: tie the session to the resend's code.
+            store.insert_bazibo_issuance(
+                conn, txn_id=session_id, code_id=chosen.code_id, state=store.BAZIBO_SHOWN,
+                attempts=0, created_at=chosen.created_at, updated_at=now_iso,
+            )
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
         raise
     return chosen
+
+
+def known(conn: sqlite3.Connection, session_id: str) -> bool:
+    """Whether the session already has a code: a row only a signed webhook,
+    an earlier verified claim or an operator writes. Such sessions are not
+    charged to the global lookup cap, so random ids cannot crowd out real
+    buyers (they are still verified with Stripe)."""
+    return any(
+        row["code_id"] for row in store.bazibo_session_rows(conn, session_id)
+        if row["txn_id"] == session_id
+    )
+
+
+def _known_blocking(settings: Settings, session_id: str) -> bool:
+    conn = store.connect(settings.db)
+    try:
+        return known(conn, session_id)
+    finally:
+        conn.close()
 
 
 def _claim_blocking(settings: Settings, session_id: str, now: datetime) -> Claimed | None:
@@ -396,14 +435,14 @@ def render_code(code: str, bz: BaziboSettings) -> str:
     ))
 
 
-def render_message(kind: str, bz: BaziboSettings | None) -> str:
+def render_message(kind: str, bz: BaziboSettings | None, *, refresh: bool = False) -> str:
     h_nl, p_nl, h_en, p_en = _MESSAGES[kind]
     body = (
         f"<h1>{html.escape(h_nl)}</h1>\n<p>{html.escape(p_nl)}</p>\n"
         f'<h1 lang="en" class="en">{html.escape(h_en)}</h1>\n<p lang="en" class="en">{html.escape(p_en)}</p>\n'
         + (_contact(bz) if bz is not None else "")
     )
-    return _page(body, refresh=kind == "unpaid")
+    return _page(body, refresh=refresh)
 
 
 def _reply(status: int, content: str, headers: dict | None = None) -> HTMLResponse:
@@ -435,7 +474,11 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
             return _reply(404, render_message("unknown", bz))
         ref = mail.safe_ref(session_id)
 
-        if not _allow_global(GLOBAL_LOOKUPS_PER_MINUTE, time.monotonic()):
+        try:
+            seen = await run_in_threadpool(_known_blocking, settings, session_id)
+        except sqlite3.Error:
+            seen = False
+        if not seen and not _allow_global(GLOBAL_LOOKUPS_PER_MINUTE, time.monotonic()):
             _logger.warning("event=bazibo-claim outcome=global-rate txn_id=%s", ref)
             return _reply(429, render_message("rate", bz), {"Retry-After": "60"})
 
@@ -454,13 +497,19 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
         if verdict == "foreign":
             _logger.info("event=bazibo-claim outcome=foreign txn_id=%s", ref)
             return _reply(404, render_message("unknown", bz))
-        if verdict == "unpaid":
-            _logger.info("event=bazibo-claim outcome=unpaid txn_id=%s", ref)
-            return _reply(200, render_message("unpaid", bz))
+        if verdict in ("unpaid", "pending"):
+            _logger.info("event=bazibo-claim outcome=%s txn_id=%s", verdict, ref)
+            return _reply(200, render_message("unpaid", bz, refresh=verdict == "pending"))
 
-        claimed = await run_in_threadpool(
-            _claim_blocking, settings, session_id, request.app.state.now()
-        )
+        try:
+            claimed = await run_in_threadpool(
+                _claim_blocking, settings, session_id, request.app.state.now()
+            )
+        except sqlite3.OperationalError:
+            # A locked database past the busy timeout: a friendly retry page,
+            # not the JSON 500.
+            _logger.warning("event=bazibo-claim outcome=db-busy txn_id=%s", ref)
+            return _reply(503, render_message("unavailable", bz), {"Retry-After": "60"})
         if claimed is None:
             _logger.warning("event=bazibo-claim outcome=revoked txn_id=%s", ref)
             return _reply(410, render_message("revoked", bz))

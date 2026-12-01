@@ -697,6 +697,11 @@ def _load_stripe_claim(
                 "NETNL_STRIPE_API_KEY must be a Stripe secret or restricted key "
                 "(rk_live_..., value not shown)"
             )
+        if key.startswith("sk_live_"):
+            raise SettingsError(
+                "NETNL_STRIPE_API_KEY must be a restricted key (rk_live_..., Checkout Sessions "
+                "read), not the account's full secret key (value not shown)"
+            )
         if "_test_" in key[:8] and not allow_test:
             raise SettingsError(
                 "NETNL_STRIPE_API_KEY is a test key but NETNL_STRIPE_ALLOW_TEST_MODE is not 1 "

@@ -278,14 +278,21 @@ def test_a_session_without_line_items_fails_the_price_check(c_client, c_conn, fa
     assert store.find_bazibo_issuance(c_conn, SID) is None
 
 
-@pytest.mark.parametrize("change", [{"paid": False}, {"status": "open"}, {"status": "expired"}])
-def test_unpaid_sessions_get_a_waiting_page_without_a_code(c_client, c_conn, fake_stripe, change):
+@pytest.mark.parametrize("change,refresh", [({"paid": False}, True), ({"paid": False, "status": "open"}, False)])
+def test_unpaid_sessions_get_a_waiting_page_without_a_code(c_client, c_conn, fake_stripe, change, refresh):
     fake_stripe.sessions[SID] = stripe_session(**change)
     resp = claim(c_client)
     assert resp.status_code == 200 and page_code(resp) is None
-    assert 'http-equiv="refresh"' in resp.text
+    assert ('http-equiv="refresh"' in resp.text) is refresh
     assert store.find_bazibo_issuance(c_conn, SID) is None
     assert c_conn.execute("SELECT COUNT(*) AS n FROM bazibo_watch").fetchone()["n"] == 0
+
+
+def test_an_expired_session_is_unknown_and_does_not_refresh(c_client, c_conn, fake_stripe):
+    fake_stripe.sessions[SID] = stripe_session(paid=False, status="expired")
+    resp = claim(c_client)
+    assert resp.status_code == 404 and page_code(resp) is None
+    assert 'http-equiv="refresh"' not in resp.text
 
 
 def test_unknown_session_is_404_without_a_code(c_client, c_conn, fake_stripe):
@@ -372,8 +379,10 @@ def test_global_lookup_cap_cannot_be_evicted_by_many_ip_keys(c_client, fake_stri
     monkeypatch.setattr(bazibo_claim, "GLOBAL_LOOKUPS_PER_MINUTE", 3)
     monkeypatch.setattr(bazibo_claim, "_MAX_BUCKETS", 2)
     for i in range(3):
-        assert claim(c_client, **{"CF-Connecting-IP": f"203.0.113.{i}"}).status_code == 200
-    resp = claim(c_client, **{"CF-Connecting-IP": "203.0.113.200"})
+        sid = f"cs_live_fresh{i}"
+        fake_stripe.sessions[sid] = stripe_session(sid=sid)
+        assert claim(c_client, sid=sid, **{"CF-Connecting-IP": f"203.0.113.{i}"}).status_code == 200
+    resp = claim(c_client, **{"CF-Connecting-IP": "203.0.113.200"})  # SID: not seen yet
     assert resp.status_code == 429
     assert len(fake_stripe.calls) == 3
 
@@ -394,7 +403,8 @@ def test_post_is_not_a_route(c_client):
     assert c_client.post("/bazibo/claim", params={"session_id": SID}).status_code == 501
 
 
-@pytest.mark.parametrize("key", ["sk_bogus", "pk_live_abc", "rk_live_has space", "whsec_abc"])
+@pytest.mark.parametrize("key", ["sk_bogus", "pk_live_abc", "rk_live_has space", "whsec_abc",
+                                 "sk_" + "live_" + "full-secret-key"])
 def test_bad_api_key_is_refused_without_echo(c_env, key):
     with pytest.raises(SettingsError) as exc:
         load(dict(c_env, NETNL_STRIPE_API_KEY=key))
@@ -493,3 +503,80 @@ def test_urllib_fetch_builds_the_request_and_maps_errors(monkeypatch):
     monkeypatch.setattr(bazibo_claim.urllib.request, "urlopen", down)
     with pytest.raises(bazibo_claim.StripeUnavailable):
         bazibo_claim.urllib_fetch(API_KEY, SID)
+
+
+# --- review round 1 -------------------------------------------------------------
+
+
+def test_a_revoked_resend_is_never_replaced_by_a_fresh_code(c_client, c_conn, clock):
+    # webhook: no address -> undeliverable row without a code id
+    post(c_client, clock, session_event(sid=SID, email=None))
+    _row(c_conn, SID + "-resend1", "22" * 10, "2026-01-01T12:10:44+00:00")
+    store.revoke_bazibo_code(c_conn, "22" * 10, reason="auto", at="2026-01-01T13:00:00+00:00")
+    c_conn.commit()
+    resp = claim(c_client)
+    assert resp.status_code == 410 and page_code(resp) is None
+    assert store.find_bazibo_issuance(c_conn, SID)["code_id"] == ""
+
+
+def test_a_resend_without_the_session_row_ties_a_late_webhook_to_it(c_client, c_conn, clock, recording_sender):
+    _row(c_conn, SID + "-resend1", "22" * 10, "2025-12-30T12:10:44+00:00")
+    shown = page_code(claim(c_client))
+    assert bazibo.verify(TEST_PUB, shown).code_id_hex == "22" * 10
+    row = store.find_bazibo_issuance(c_conn, SID)
+    assert row["state"] == store.BAZIBO_SHOWN and row["code_id"] == "22" * 10
+    post(c_client, clock, session_event(sid=SID))
+    [m] = codes(recording_sender)
+    assert _code_from_mail(m) == shown
+
+
+def test_known_sessions_are_not_charged_to_the_global_cap(c_client, c_conn, fake_stripe, monkeypatch):
+    monkeypatch.setattr(bazibo_claim, "GLOBAL_LOOKUPS_PER_MINUTE", 2)
+    _row(c_conn, SID, "11" * 10, "2026-01-01T11:52:23+00:00")
+    for i in range(2):  # random ids use up the cap
+        claim(c_client, sid=f"cs_live_random{i}", **{"CF-Connecting-IP": f"203.0.113.{i}"})
+    assert claim(c_client, sid="cs_live_random9", **{"CF-Connecting-IP": "203.0.113.9"}).status_code == 429
+    resp = claim(c_client, **{"CF-Connecting-IP": "198.51.100.1"})
+    assert resp.status_code == 200 and page_code(resp) is not None
+    assert fake_stripe.calls[-1] == (API_KEY, SID)  # still verified with Stripe
+
+
+def test_no_cors_read_of_the_claim_page(c_client):
+    resp = claim(c_client, Origin="https://bazibo.nl")
+    assert "access-control-allow-origin" not in resp.headers
+    assert resp.headers["cache-control"] == "no-store"
+
+
+def test_a_locked_database_is_a_friendly_503(c_client, monkeypatch):
+    import sqlite3
+
+    def locked(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(bazibo_claim, "_claim_blocking", locked)
+    resp = claim(c_client)
+    assert resp.status_code == 503 and page_code(resp) is None
+    assert resp.headers["content-type"].startswith("text/html")
+
+
+def test_claim_and_webhook_in_threads_agree(c_env, fake_opener, recording_sender, fake_stripe, tmp_path):
+    """Real threads, one database: claim and webhook race for a fresh session."""
+    import threading
+    from datetime import datetime, timezone
+
+    from conftest import Clock
+
+    clock = Clock(datetime.now(timezone.utc))
+    app = create_app(load(c_env), opener=fake_opener, now=clock, sender=recording_sender,
+                     stripe_fetch=fake_stripe)
+    client = TestClient(app)
+    for n in range(8):
+        sid = f"cs_live_race{n}"
+        fake_stripe.sessions[sid] = stripe_session(sid=sid)
+        shown = []
+        t1 = threading.Thread(target=lambda: shown.append(page_code(claim(client, sid=sid))))
+        t2 = threading.Thread(target=lambda: post(client, clock, session_event(sid=sid)))
+        t1.start(); t2.start(); t1.join(); t2.join()
+        mailed = [_code_from_mail(m) for m in codes(recording_sender) if m.to == "ouder@example.org"]
+        assert shown[0] == mailed[-1]
+    assert len(codes(recording_sender)) == 8
