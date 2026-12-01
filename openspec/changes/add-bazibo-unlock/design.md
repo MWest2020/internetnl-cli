@@ -329,3 +329,41 @@ went out (alert once, retried on a failed send). The subject carries the
 transaction id reduced to `[A-Za-z0-9_.:-]` (`?` otherwise), so nothing
 from BMC reaches a header. Not covered: a payment BMC never sends a webhook
 for; BMC's own sale notifications remain the check for that.
+
+## Round 4 (2026-12-01): the code on screen after payment
+
+Mark, 1 Dec 2026: three code mails failed that day, two on a blocklisted
+relay and one on a full Gmail inbox (452 4.2.2), which no relay can reach.
+"die moet 100% een code krijgen". Mail alone cannot guarantee delivery.
+
+### D14 — The claim page (`GET /bazibo/claim?session_id=cs_...`)
+
+The Payment Link's after-completion redirects to the claim page with
+`{CHECKOUT_SESSION_ID}`. The page shows the code, an unlock button to
+`https://bazibo.nl/#unlock=<code>`, the QR and "we also mailed it to you".
+
+- **Stripe verification on every request** with `NETNL_STRIPE_API_KEY`
+  (Checkout Sessions read): the session exists for this account, has our
+  payment link, our price (`NETNL_STRIPE_PRICE_ID`, from the expanded line
+  items; the webhook cannot check this without a key, the page can),
+  `mode=payment`, `livemode` unless test mode is allowed, `status=complete`
+  and `payment_status=paid`. Anything else is a page without a code.
+- **One code per session.** Keyed on the session id in `bazibo_issuance`,
+  like the webhook, in one `BEGIN IMMEDIATE` step. An existing row's code
+  is re-derived (D3); a page faster than the webhook inserts a `shown` row
+  (attempts 0) and a watch row (D13); the webhook's `_persist` takes a
+  `shown` row over like a `failed` one and mails the same code. An
+  `undeliverable` row gets its code id here. Hand resends keyed
+  `<session>-resend<N>` count as the session's: the newest code that is not
+  revoked is shown, so the page matches the mail the buyer has.
+- **Leakage.** The code is only in the response body: never logged, never
+  stored, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, the
+  unlock link carries it in the fragment. The session id is the bearer
+  secret; it is in the buyer's browser after checkout, and Stripe's ids
+  are unguessable.
+- **Abuse.** Per-IP limit (`NETNL_BAZIBO_CLAIM_PER_MINUTE`, 10) and a
+  global cap of 120 Stripe lookups a minute that no number of IP keys can
+  evict. The session id must match `cs_(live|test)_[A-Za-z0-9]{1,200}`
+  before Stripe is asked.
+- **The page.** Static HTML, no script; CSP `default-src 'none'` plus the
+  inline stylesheet by hash; the QR is inline SVG.

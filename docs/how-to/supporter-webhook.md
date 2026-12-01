@@ -276,6 +276,55 @@ the ConfigMap while testing), restart, pay once with a test card
 For live, run the same with the live key, replace both values, remove the
 test-mode switch. The payment link URL goes into Bazibo's `PAY_URL`.
 
+### The claim page: `GET /bazibo/claim?session_id=cs_…`
+
+Mark, 1 Dec 2026, after a code mail bounced on a full inbox: "die moet 100%
+een code krijgen" (design.md D14). The Payment Link redirects the buyer
+after checkout to
+`https://api.westerweel.work/bazibo/claim?session_id={CHECKOUT_SESSION_ID}`,
+and that page shows the code right away: a big "Ontgrendel Bazibo / Unlock
+Bazibo" button to `https://bazibo.nl/#unlock=<code>`, the QR, the code as
+text and "we also mailed it to you", in Dutch and English. Mail is no longer
+the only way the code reaches the buyer.
+
+- The route exists while the Stripe webhook is configured **and**
+  `NETNL_STRIPE_API_KEY` is set (Secret `netnl-bridge`): a restricted key
+  with **Checkout Sessions: Read** is enough. Without the key the path is
+  the ordinary 501.
+- Every request asks Stripe for the session with that key
+  (`expand[]=line_items`). Shown only when the session belongs to this
+  account (another account's id is a 404 at Stripe), has
+  `payment_link = NETNL_STRIPE_PAYMENT_LINK_ID`, the price
+  `NETNL_STRIPE_PRICE_ID` among its line items (when set), `mode=payment`,
+  `livemode` (unless test mode is allowed), `status=complete` and
+  `payment_status=paid`.
+- The code is the webhook's: both key on the session id in
+  `bazibo_issuance`. A page that is faster than the webhook writes a row in
+  state `shown` (attempts 0) with a new code id; the webhook then takes
+  that row over and mails the **same** code. A hand resend
+  (`--ref <session>-resend1`) is the code the buyer got by mail, so the
+  newest code of the session and its resends that is not revoked is shown.
+- No code for an unknown, foreign, malformed or unpaid session (unpaid: a
+  page that refreshes every 15 s), nor when every code of the session is
+  revoked (410). Stripe unreachable: 503 with `Retry-After`.
+- Per client IP `NETNL_BAZIBO_CLAIM_PER_MINUTE` (10) requests a minute, and
+  at most 120 Stripe lookups a minute in total; then 429.
+- Every reply is `Cache-Control: no-store`, `X-Robots-Tag: noindex`, with a
+  CSP that allows only the page's own inline stylesheet (by hash): no
+  script, no external resource. Logs carry the outcome, the session id and
+  the code id, never the code.
+
+Pointing the link at the page touches nothing but the link (Payment Links
+"Write"; no product, price or endpoint is looked up or made):
+
+```sh
+STRIPE_API_KEY=rk_live_… uv run netnl-stripe-setup --claim-redirect-only plink_…
+# plink_…: after-completion redirect to https://api.westerweel.work/bazibo/claim?session_id={CHECKOUT_SESSION_ID} set
+```
+
+A claim link works for an earlier purchase too: send a buyer whose mail
+bounced `https://api.westerweel.work/bazibo/claim?session_id=<their cs_…>`.
+
 ### The code and the mail
 
 The code is `BZB1.<payload>.<signature>` (format v1, shared with the Bazibo
@@ -480,6 +529,9 @@ The revocation list is the `bazibo_revoked` table (`code_id`, `reason` =
 | `NETNL_STRIPE_WEBHOOK_SECRET` | unset | Secret. The Stripe endpoint's `whsec_…`; with the link id it switches `/webhooks/stripe` on. |
 | `NETNL_STRIPE_PAYMENT_LINK_ID` | unset | The Payment Link (`plink_…`) whose paid sessions mint a code. |
 | `NETNL_STRIPE_ALLOW_TEST_MODE` | `0` | `1`: test-mode sessions mint codes too (only while testing). |
+| `NETNL_STRIPE_API_KEY` | unset | Secret. Restricted key with Checkout Sessions "Read"; switches `GET /bazibo/claim` on. A test key needs `NETNL_STRIPE_ALLOW_TEST_MODE=1`. |
+| `NETNL_STRIPE_PRICE_ID` | unset | The claim page also requires this price (`price_…`) among the session's line items. |
+| `NETNL_BAZIBO_CLAIM_PER_MINUTE` | `10` | Per-address claim page requests per minute. |
 | `NETNL_BAZIBO_DEVICE_LIMIT` | `10` | Devices per code. |
 | `NETNL_BAZIBO_AUTO_REVOKE_AT` | `100` | Distinct devices that revoke a code. |
 | `NETNL_BAZIBO_ACTIVATE_PER_MINUTE` | `10` | Per-address activation requests per minute. |
