@@ -27,7 +27,7 @@ from starlette.requests import ClientDisconnect
 from internetnl_cli.client import Opener, urllib_opener
 from internetnl_cli.errors import ApiError, TransportError
 
-from netnl import auth, bazibo_activation, demo, limits, mail, store, stripe_webhook, supporter, upstream
+from netnl import auth, bazibo_activation, bazibo_claim, demo, limits, mail, store, stripe_webhook, supporter, upstream
 from netnl.errors import NetnlHTTPError
 from netnl.replies import API_VERSION, NOTICE, error_body
 from netnl.settings import Settings
@@ -153,6 +153,7 @@ def create_app(
     opener: Opener | None = None,
     now: Callable[[], datetime] | None = None,
     sender: mail.Sender | None = None,
+    stripe_fetch: "bazibo_claim.Fetch | None" = None,
 ) -> FastAPI:
     # No docs/openapi/redoc routes: those would leak framework-specific
     # paths outside the v2 shape this facade otherwise guarantees.
@@ -185,6 +186,9 @@ def create_app(
     # constructed) otherwise.
     if settings.supporter is not None:
         app.state.sender = sender or mail.build_sender(settings)
+    # The claim page's Stripe lookup (`netnl.bazibo_claim`), injectable for
+    # tests like `opener` and `sender`.
+    app.state.stripe_fetch = stripe_fetch or bazibo_claim.urllib_fetch
 
     @app.middleware("http")
     async def enforce_body_size(request: Request, call_next):
@@ -222,6 +226,13 @@ def create_app(
         response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():
             response.headers[name] = value
+        if request.url.path == bazibo_claim.PATH and response.headers.get(
+            "content-type", ""
+        ).startswith("text/html"):
+            # The claim page's own CSP: the default plus its one inline
+            # stylesheet, by hash (design.md D14). Only for the page itself;
+            # a 501 or 500 JSON reply on that path keeps the default.
+            response.headers["Content-Security-Policy"] = bazibo_claim.CSP
         return response
 
     @app.middleware("http")
@@ -534,5 +545,9 @@ def create_app(
         @app.post("/webhooks/stripe")
         async def webhook_stripe(request: Request) -> dict:
             return await stripe_webhook.handle(request, settings)
+
+        # The claim page (design.md D14): only while NETNL_STRIPE_API_KEY
+        # is set too.
+        bazibo_claim.register_routes(app, settings)
 
     return app

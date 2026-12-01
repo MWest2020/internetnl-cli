@@ -63,7 +63,10 @@ def test_first_run_creates_all_four_and_prints_what_the_secret_needs():
     [price] = fake.objects["prices"]
     assert price["unit_amount"] == 100 and price["currency"] == "eur"
     [link] = fake.objects["payment_links"]
-    assert link["params"]["after_completion[hosted_confirmation][custom_message]"] == stripe_setup.CONFIRMATION
+    assert link["params"]["after_completion[type]"] == "redirect"
+    assert link["params"]["after_completion[redirect][url]"] == (
+        "https://api.westerweel.work/bazibo/claim?session_id={CHECKOUT_SESSION_ID}"
+    )
     assert link["params"]["line_items[0][price]"] == price["id"]
     [hook] = fake.objects["webhook_endpoints"]
     assert hook["url"] == "https://api.westerweel.work/webhooks/stripe"
@@ -132,3 +135,53 @@ def test_a_stripe_error_is_reported_without_the_key():
         raise stripe_setup.StripeError("Stripe answered 403 on GET /v1/products: no permission")
     rc, _, err = run(failing)
     assert rc == 1 and "403" in err and "rk_" not in err
+
+
+# --- --claim-redirect-only (design.md D14) --------------------------------------
+
+
+class OneLink:
+    """A Stripe API with one payment link and nothing else."""
+
+    def __init__(self, metadata=None, after=None):
+        self.link = {"id": "plink_1Abc", "metadata": {"bazibo": "web-unlock"} if metadata is None else metadata,
+                     "after_completion": after or {"type": "hosted_confirmation",
+                                                   "hosted_confirmation": {"custom_message": "x"}}}
+        self.calls: list[tuple[str, str, dict]] = []
+
+    def __call__(self, method, path, params):
+        self.calls.append((method, path, dict(params)))
+        assert path == "/v1/payment_links/plink_1Abc", path
+        if method == "POST":
+            p = dict(params)
+            self.link["after_completion"] = {"type": p["after_completion[type]"],
+                                             "redirect": {"url": p["after_completion[redirect][url]"]}}
+        return self.link
+
+
+def test_claim_redirect_only_touches_just_the_link():
+    fake = OneLink()
+    rc, out, _ = run(fake, "--claim-redirect-only", "plink_1Abc")
+    assert rc == 0 and "set" in out
+    assert [(m, p) for m, p, _ in fake.calls] == [
+        ("GET", "/v1/payment_links/plink_1Abc"), ("POST", "/v1/payment_links/plink_1Abc")]
+    assert fake.calls[1][2] == {
+        "after_completion[type]": "redirect",
+        "after_completion[redirect][url]": stripe_setup.CLAIM_URL,
+    }
+    rc, out, _ = run(fake, "--claim-redirect-only", "plink_1Abc")
+    assert rc == 0 and "already set" in out
+    assert [m for m, _, _ in fake.calls].count("POST") == 1
+
+
+def test_claim_redirect_only_refuses_an_untagged_link():
+    fake = OneLink(metadata={})
+    rc, _, err = run(fake, "--claim-redirect-only", "plink_1Abc")
+    assert rc == 1 and "not changed" in err
+    assert [m for m, _, _ in fake.calls] == ["GET"]
+
+
+def test_claim_redirect_only_validates_the_id():
+    fake = OneLink()
+    rc, _, err = run(fake, "--claim-redirect-only", "../v1/products")
+    assert rc == 1 and fake.calls == []

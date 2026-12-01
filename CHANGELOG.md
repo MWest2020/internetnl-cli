@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `GET /bazibo/claim?session_id=cs_…`: the Bazibo code on screen right after
+  a Stripe Payment Link checkout, with an unlock button, the QR and "we also
+  mailed it", in Dutch and English (`add-bazibo-unlock` D14). The session is
+  verified with Stripe on every request (our account, payment link and
+  price, paid); the code is the webhook's, keyed on the session id, so page
+  and mail always carry the same code. Rate-limited, `no-store`, a CSP of its
+  own, the code never logged. On while `NETNL_STRIPE_API_KEY` is set
+  (`NETNL_STRIPE_PRICE_ID`, `NETNL_BAZIBO_CLAIM_PER_MINUTE` optional).
+- `netnl-stripe-setup --claim-redirect-only PLINK` points an existing
+  Payment Link at the claim page and touches nothing else; new links get
+  that redirect instead of the hosted confirmation.
+
 ### Fixed
 
 - Every mail carries a `Date` (UTC) and a `Message-ID` whose domain is

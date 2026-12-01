@@ -4,8 +4,9 @@ Stripe API, with a restricted key in `STRIPE_API_KEY`:
 
 - the Product "Bazibo volledige versie (web)";
 - a one-time Price of EUR 1.00;
-- a Payment Link for it, with a confirmation message (Checkout always asks
-  for the buyer's email address);
+- a Payment Link for it that redirects to the claim page after payment
+  (`CLAIM_URL`, design.md D14; Checkout always asks for the buyer's email
+  address);
 - a Webhook Endpoint at https://api.westerweel.work/webhooks/stripe for
   `checkout.session.completed` and `checkout.session.async_payment_succeeded`.
 
@@ -21,6 +22,11 @@ the secret only in that one line.
 
 Restricted key permissions: Products, Prices, Payment Links and Webhook
 Endpoints, each "Write". Test mode first: a test key makes test objects.
+
+`--claim-redirect-only PLINK` touches one existing Payment Link and nothing
+else (no product, price or endpoint is looked up or made): it sets the
+link's after-completion to a redirect to `CLAIM_URL` unless it already is
+one. Needs only Payment Links "Write".
 """
 
 from __future__ import annotations
@@ -39,6 +45,9 @@ TAG_KEY, TAG_VALUE = "bazibo", "web-unlock"
 PRODUCT_NAME = "Bazibo volledige versie (web)"
 UNIT_AMOUNT, CURRENCY = 100, "eur"
 CONFIRMATION = "Bedankt! Je code komt binnen een paar minuten per mail. / Thanks! Your code arrives by email within minutes."
+# Where a completed checkout lands (`netnl.bazibo_claim`); Stripe fills in
+# the session id.
+CLAIM_URL = "https://api.westerweel.work/bazibo/claim?session_id={CHECKOUT_SESSION_ID}"
 ENDPOINT = "https://api.westerweel.work/webhooks/stripe"
 EVENTS = ("checkout.session.completed", "checkout.session.async_payment_succeeded")
 API_VERSION = "2024-06-20"
@@ -93,6 +102,27 @@ def _list(request: Requester, path: str, params: list[tuple[str, str]]) -> list[
     return out
 
 
+def _redirect_params(url: str) -> list[tuple[str, str]]:
+    return [("after_completion[type]", "redirect"), ("after_completion[redirect][url]", url)]
+
+
+def set_claim_redirect(request: Requester, link_id: str, url: str = CLAIM_URL) -> bool:
+    """Point one existing Payment Link's after-completion at `url`. Returns
+    whether it changed. Refuses a link without metadata
+    `bazibo=web-unlock`: that is not ours to change."""
+    link = request("GET", f"/v1/payment_links/{link_id}", [])
+    if not _tagged(link):
+        raise StripeError(f"{link_id} has no metadata {TAG_KEY}={TAG_VALUE}: not changed")
+    after = link.get("after_completion") or {}
+    if after.get("type") == "redirect" and (after.get("redirect") or {}).get("url") == url:
+        return False
+    updated = request("POST", f"/v1/payment_links/{link_id}", _redirect_params(url))
+    got = updated.get("after_completion") or {}
+    if got.get("type") != "redirect" or (got.get("redirect") or {}).get("url") != url:
+        raise StripeError(f"{link_id}: Stripe did not keep the redirect")
+    return True
+
+
 def ensure(request: Requester, *, endpoint: str = ENDPOINT, new_secret: bool = False) -> dict:
     """Find or create the four objects. Returns what to print."""
     tag = [(f"metadata[{TAG_KEY}]", TAG_VALUE)]
@@ -117,9 +147,7 @@ def ensure(request: Requester, *, endpoint: str = ENDPOINT, new_secret: bool = F
     if link is None:
         link = request("POST", "/v1/payment_links", [
             ("line_items[0][price]", price["id"]), ("line_items[0][quantity]", "1"),
-            ("after_completion[type]", "hosted_confirmation"),
-            ("after_completion[hosted_confirmation][custom_message]", CONFIRMATION),
-        ] + tag)
+        ] + _redirect_params(CLAIM_URL) + tag)
         made.append("payment link")
 
     secret = None
@@ -160,7 +188,14 @@ def main(argv: list[str] | None = None, *, stdout: IO[str] | None = None, stderr
     parser.add_argument("--endpoint", default=ENDPOINT, help=f"webhook URL (default {ENDPOINT})")
     parser.add_argument("--new-webhook-secret", action="store_true",
                         help="delete and recreate the webhook endpoint, to get a new secret")
+    parser.add_argument("--claim-redirect-only", metavar="PLINK",
+                        help="only set this payment link's after-completion redirect to the claim page")
     args = parser.parse_args(argv)
+    if args.claim_redirect_only is not None and not (
+        args.claim_redirect_only.startswith("plink_") and args.claim_redirect_only[6:].isalnum()
+    ):
+        print("error: --claim-redirect-only takes a Payment Link id (plink_...)", file=stderr)
+        return 1
     if not args.endpoint.startswith("https://"):
         print("error: --endpoint must be an https:// URL", file=stderr)
         return 1
@@ -170,6 +205,15 @@ def main(argv: list[str] | None = None, *, stdout: IO[str] | None = None, stderr
             print("error: set STRIPE_API_KEY to a restricted key (rk_test_... first)", file=stderr)
             return 1
         requester = urllib_requester(key)
+    if args.claim_redirect_only is not None:
+        try:
+            changed = set_claim_redirect(requester, args.claim_redirect_only)
+        except StripeError as exc:
+            print(f"error: {exc}", file=stderr)
+            return 1
+        state = "set" if changed else "already set"
+        print(f"{args.claim_redirect_only}: after-completion redirect to {CLAIM_URL} {state}", file=stdout)
+        return 0
     try:
         r = ensure(requester, endpoint=args.endpoint, new_secret=args.new_webhook_secret)
     except StripeError as exc:

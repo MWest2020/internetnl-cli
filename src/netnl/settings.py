@@ -476,6 +476,7 @@ _BAZIBO_NUMERIC_DEFAULTS = {
     "NETNL_BAZIBO_DEVICE_LIMIT": ("device_limit", 10),
     "NETNL_BAZIBO_AUTO_REVOKE_AT": ("auto_revoke_at", 100),
     "NETNL_BAZIBO_ACTIVATE_PER_MINUTE": ("activate_per_minute", 10),
+    "NETNL_BAZIBO_CLAIM_PER_MINUTE": ("claim_per_minute", 10),
     "NETNL_BMC_POLL_LOOKBACK_HOURS": ("poll_lookback_hours", 168),
     "NETNL_BMC_POLL_MAX_PAGES": ("poll_max_pages", 10),
 }
@@ -553,6 +554,13 @@ class BaziboSettings:
     stripe_webhook_secret: str | None = field(default=None, repr=False)
     stripe_payment_link_id: str | None = None
     stripe_allow_test_mode: bool = False
+    # The claim page (`GET /bazibo/claim`, design.md D14): exists while the
+    # Stripe webhook is configured and this key is set. A restricted key
+    # with "Checkout Sessions: Read" is all it needs. `repr=False`, like
+    # the other secrets.
+    stripe_api_key: str | None = field(default=None, repr=False)
+    stripe_price_id: str | None = None
+    claim_per_minute: int = 10
     # `netnl-admin bazibo watch` (CronJob): one mail per transaction whose
     # code was not delivered within `alert_after_minutes`. Off while unset.
     alert_to: str | None = None
@@ -666,6 +674,46 @@ def _load_bazibo_mail(env: Mapping[str, str]) -> BaziboMail:
     return BaziboMail(relay=relay, from_addr=from_addr, from_name=from_name, reply_to=reply_to)
 
 
+def _load_stripe_claim(
+    env: Mapping[str, str], *, wants_stripe: bool, allow_test: bool
+) -> tuple[str | None, str | None]:
+    """`NETNL_STRIPE_API_KEY` and `NETNL_STRIPE_PRICE_ID` for the claim page
+    (`GET /bazibo/claim`). Both optional; neither without the Stripe
+    webhook. A test key without `NETNL_STRIPE_ALLOW_TEST_MODE=1` could only
+    ever see test sessions that are then refused, so it is refused here.
+    No error echoes the key."""
+    key = (env.get("NETNL_STRIPE_API_KEY") or "").strip() or None
+    price = (env.get("NETNL_STRIPE_PRICE_ID") or "").strip() or None
+    if (key is not None or price is not None) and not wants_stripe:
+        raise SettingsError(
+            "NETNL_STRIPE_API_KEY/NETNL_STRIPE_PRICE_ID need the Stripe webhook "
+            "(NETNL_STRIPE_WEBHOOK_SECRET and NETNL_STRIPE_PAYMENT_LINK_ID)"
+        )
+    if key is not None:
+        if not key.startswith(("rk_live_", "rk_test_", "sk_live_", "sk_test_")) or not (
+            key.isascii() and key.isprintable()
+        ) or any(ch.isspace() for ch in key) or len(key) > 255:
+            raise SettingsError(
+                "NETNL_STRIPE_API_KEY must be a Stripe secret or restricted key "
+                "(rk_live_..., value not shown)"
+            )
+        if key.startswith("sk_live_"):
+            raise SettingsError(
+                "NETNL_STRIPE_API_KEY must be a restricted key (rk_live_..., Checkout Sessions "
+                "read), not the account's full secret key (value not shown)"
+            )
+        if "_test_" in key[:8] and not allow_test:
+            raise SettingsError(
+                "NETNL_STRIPE_API_KEY is a test key but NETNL_STRIPE_ALLOW_TEST_MODE is not 1 "
+                "(value not shown)"
+            )
+    if price is not None and not (
+        price.startswith("price_") and price[6:].isalnum() and price.isascii() and len(price) <= 64
+    ):
+        raise SettingsError(f"NETNL_STRIPE_PRICE_ID must be a Price id (price_...): got {price!r}")
+    return key, price
+
+
 def _load_bazibo(env: Mapping[str, str], *, supporter: SupporterSettings | None) -> BaziboSettings | None:
     """Fail-fast on every half-configured state:
 
@@ -702,6 +750,7 @@ def _load_bazibo(env: Mapping[str, str], *, supporter: SupporterSettings | None)
     raw_test = env.get("NETNL_STRIPE_ALLOW_TEST_MODE", "0")
     if raw_test not in ("0", "1"):
         raise SettingsError(f"NETNL_STRIPE_ALLOW_TEST_MODE must be '0' or '1': got {raw_test!r}")
+    stripe_api_key, stripe_price = _load_stripe_claim(env, wants_stripe=wants_stripe, allow_test=raw_test == "1")
 
     if raw_key is None:
         if wants_extra:
@@ -762,6 +811,8 @@ def _load_bazibo(env: Mapping[str, str], *, supporter: SupporterSettings | None)
         )
     if numeric["activate_per_minute"] < 1:
         raise SettingsError("NETNL_BAZIBO_ACTIVATE_PER_MINUTE must be at least 1")
+    if numeric["claim_per_minute"] < 1:
+        raise SettingsError("NETNL_BAZIBO_CLAIM_PER_MINUTE must be at least 1")
     if numeric["poll_max_pages"] < 1:
         raise SettingsError("NETNL_BMC_POLL_MAX_PAGES must be at least 1")
 
@@ -850,6 +901,8 @@ def _load_bazibo(env: Mapping[str, str], *, supporter: SupporterSettings | None)
         stripe_webhook_secret=stripe_secret,
         stripe_payment_link_id=stripe_link,
         stripe_allow_test_mode=raw_test == "1",
+        stripe_api_key=stripe_api_key,
+        stripe_price_id=stripe_price,
         alert_to=alert_to,
         alert_after_minutes=alert_after,
         mail=bazibo_mail,

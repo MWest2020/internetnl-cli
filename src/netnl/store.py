@@ -607,7 +607,12 @@ def count_issuances_since(conn: sqlite3.Connection, cutoff_iso: str) -> int:
 
 
 # --- Bazibo unlock codes (openspec/changes/add-bazibo-unlock) ---------------
-# `bazibo_issuance.state` reuses the SUPPORTER_* state names above.
+# `bazibo_issuance.state` reuses the SUPPORTER_* state names above, plus one
+# of its own: `shown`, a row the claim page (`GET /bazibo/claim`, design.md
+# D14) wrote for a paid Checkout Session before its webhook arrived. The code
+# is on the buyer's screen but no mail has gone out yet; the webhook (or a
+# hand issue) takes the row over like a `failed` one and mails the same code.
+BAZIBO_SHOWN = "shown"
 
 
 def find_bazibo_issuance(conn: sqlite3.Connection, txn_id: str) -> sqlite3.Row | None:
@@ -670,6 +675,20 @@ def set_bazibo_issuance_code_id(conn: sqlite3.Connection, txn_id: str, code_id: 
         "UPDATE bazibo_issuance SET code_id = ? WHERE txn_id = ? AND code_id = ''",
         (code_id, txn_id),
     )
+
+
+def bazibo_session_rows(conn: sqlite3.Connection, txn_id: str) -> list[sqlite3.Row]:
+    """The row for `txn_id` plus its hand resends (`<txn_id>-resend<N>`,
+    runbook bazibo-nl "Bounces"), newest first. `txn_id` must not contain
+    GLOB metacharacters (`*?[`); the claim page only passes a validated
+    `cs_...` session id."""
+    if any(ch in txn_id for ch in "*?[]"):
+        raise ValueError("txn_id contains GLOB metacharacters")
+    return conn.execute(
+        "SELECT * FROM bazibo_issuance WHERE txn_id = ? OR txn_id GLOB ? "
+        "ORDER BY created_at DESC, id DESC",
+        (txn_id, txn_id + "-resend[0-9]*"),
+    ).fetchall()
 
 
 def count_bazibo_issuances_since(conn: sqlite3.Connection, cutoff_iso: str) -> int:

@@ -422,6 +422,7 @@ def build_bazibo_alert_mail(
         "pending": "pending: de mail is niet afgerond (crash tijdens versturen)",
         "failed": "failed: de mail kon niet worden verstuurd",
         "undeliverable": "undeliverable: geen bruikbaar e-mailadres in de webhook",
+        "shown": "shown: de code staat op de claim-pagina, maar er is geen mail verstuurd (webhook niet aangekomen)",
     }.get(state, f"{state}")
     body = (
         f"Bazibo-code niet verstuurd voor transactie {ref}.\n\n"

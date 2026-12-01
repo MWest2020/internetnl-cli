@@ -98,3 +98,13 @@
 - [x] 12.2 `netnl-admin bazibo watch`, `NETNL_BAZIBO_ALERT_TO`, `NETNL_BAZIBO_ALERT_AFTER_MINUTES`
 - [x] 12.3 Tests: `tests/netnl/test_netnl_bazibo_watch.py`
 - [x] 12.4 Homelab CronJob `netnl-bazibo-watch` (every 5 min), `NETNL_BAZIBO_ALERT_TO` in the ConfigMap
+
+## T13. The claim page (design D14)
+
+- [x] 13.1 `NETNL_STRIPE_API_KEY`, `NETNL_STRIPE_PRICE_ID`, `NETNL_BAZIBO_CLAIM_PER_MINUTE`; test key needs test mode
+- [x] 13.2 `netnl/bazibo_claim.py`: Stripe lookup, checks, `shown` rows, resends, page, rate limits, CSP
+- [x] 13.3 `_persist` takes a `shown` row over (no change needed: not delivered, not pending, attempts 0)
+- [x] 13.4 `netnl-stripe-setup --claim-redirect-only`; new links redirect to the claim page
+- [x] 13.5 Tests: `tests/netnl/test_netnl_bazibo_claim.py`
+- [x] 13.6 Test mode end to end: a test-card payment through the test link, the redirect, the page, Stripe's own event to the webhook, same code
+- [ ] 13.7 Live: key in `netnl-bridge`, price id in the ConfigMap, digest bump, link redirect
