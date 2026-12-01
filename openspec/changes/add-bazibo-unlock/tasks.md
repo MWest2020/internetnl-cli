@@ -107,4 +107,4 @@
 - [x] 13.4 `netnl-stripe-setup --claim-redirect-only`; new links redirect to the claim page
 - [x] 13.5 Tests: `tests/netnl/test_netnl_bazibo_claim.py`
 - [x] 13.6 Test mode end to end: a test-card payment through the test link, the redirect, the page, Stripe's own event to the webhook, same code
-- [ ] 13.7 Live: key in `netnl-bridge`, price id in the ConfigMap, digest bump, link redirect
+- [x] 13.7 Live: key in `netnl-bridge`, price id in the ConfigMap, digest bump (homelab #115), link redirect; checked live on 1 Dec 2026 for that day's four sessions
