@@ -371,8 +371,8 @@ _CODE_BODY = """\
 <p class="small">Werkt de knop niet? <a href="{link_pages}">Gebruik deze link</a>.
 <span lang="en" class="en">Button not working? <a href="{link_pages}">Use this link</a>.</span></p>
 <hr>
-<p class="small">We hebben de code ook naar je gemaild. Komt die mail niet aan, bewaar dan deze code. De code werkt in alle browsers van je gezin (tot {device_limit} apparaten) en in de Android-app vanaf versie 1.17, niet in de iPhone- en iPad-app.<br>
-<span lang="en" class="en">We also mailed it to you. If that mail does not arrive, keep this code. It works in every browser of your family (up to {device_limit} devices) and in the Android app from version 1.17, not in the iPhone and iPad app.</span></p>
+<p class="small">We hebben de code ook naar je gemaild. Komt die mail niet aan, bewaar dan deze code. De code werkt in alle browsers van je gezin (tot {device_limit} apparaten) en in de Android-app vanaf versie 1.17 (Instellingen › Al een code?), niet in de iPhone- en iPad-app.<br>
+<span lang="en" class="en">We also mailed it to you. If that mail does not arrive, keep this code. It works in every browser of your family (up to {device_limit} devices) and in the Android app from version 1.17 (Settings › Already have a code?), not in the iPhone and iPad app.</span></p>
 {contact}"""
 
 _CONTACT = """<p class="small">Vragen? <span lang="en" class="en">Questions?</span> <a href="mailto:{addr}">{addr}</a></p>"""

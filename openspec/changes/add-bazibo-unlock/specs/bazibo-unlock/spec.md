@@ -242,7 +242,7 @@ The mail SHALL be Dutch and English in one message, plaintext with an HTML
 alternative, and carry the link `https://bazibo.nl/#unlock=<code>`, the
 alternative `https://mwest2020.github.io/bazibo/#unlock=<code>`, the code as
 text, a QR code of the first link as an inline PNG (`multipart/related`,
-referenced by `cid:`), and one line saying the code works in every browser
+referenced by `cid:`), and a short paragraph saying the code works in every browser
 of the family up to the device limit and in the Android app from version
 1.17, not in the iPhone and iPad app, is kept on the device, and can be
 entered again from the mail. The HTML SHALL reference no remote image,
