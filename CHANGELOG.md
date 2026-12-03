@@ -20,6 +20,13 @@ All notable changes to this project are documented here. The format follows
   Payment Link at the claim page and touches nothing else; new links get
   that redirect instead of the hosted confirmation.
 
+### Changed
+
+- The Bazibo code mail (text and HTML) and the claim page say where the code
+  works: every browser of the family (up to the device limit) and the Android
+  app from version 1.17, not the iPhone and iPad app (Mark, 3 Dec 2026, after
+  a buyer could not use a web code in the Android app).
+
 ### Fixed
 
 - Every mail carries a `Date` (UTC) and a `Message-ID` whose domain is

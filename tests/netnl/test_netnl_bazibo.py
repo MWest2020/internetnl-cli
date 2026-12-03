@@ -461,6 +461,11 @@ def test_mail_content_links_code_qr_and_no_remote_resources(bz_client, recording
     assert f"https://mwest2020.github.io/bazibo/#unlock={code}" in m.body
     assert "Dank je wel" in m.body and "Thank you" in m.body
     assert "tot 10 apparaten" in m.body and "up to 10 devices" in m.body
+    # where the code works and where not (Mark, 3 Dec 2026), in the text and the HTML
+    for part in (m.body, m.html or ""):
+        assert "in de Android-app vanaf versie 1.17" in part and "niet in de iPhone- en iPad-app" in part
+        assert "in the Android app from version 1.17" in part and "not in the iPhone and iPad app" in part
+        assert "Instellingen › Al een code?" in part and "Settings › Already have a code?" in part
     assert m.html is not None and f'href="https://bazibo.nl/#unlock={code}"' in m.html
     assert len(m.inline_images) == 1
     image = m.inline_images[0]
