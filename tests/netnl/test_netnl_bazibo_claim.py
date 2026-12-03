@@ -119,6 +119,8 @@ def test_paid_session_shows_a_valid_code_with_button_qr_and_mail_note(c_client, 
     assert "Ontgrendel Bazibo" in resp.text and "Unlock Bazibo" in resp.text
     assert "<svg" in resp.text
     assert "We also mailed it to you" in resp.text and "ook naar je gemaild" in resp.text
+    assert "in de Android-app vanaf versie 1.17, niet in de iPhone- en iPad-app" in resp.text
+    assert "in the Android app from version 1.17, not in the iPhone and iPad app" in resp.text
     assert "hallo@bazibo.nl" in resp.text
     row = store.find_bazibo_issuance(c_conn, SID)
     assert row["state"] == store.BAZIBO_SHOWN and row["attempts"] == 0
