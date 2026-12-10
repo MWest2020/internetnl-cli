@@ -108,3 +108,10 @@
 - [x] 13.5 Tests: `tests/netnl/test_netnl_bazibo_claim.py`
 - [x] 13.6 Test mode end to end: a test-card payment through the test link, the redirect, the page, Stripe's own event to the webhook, same code
 - [x] 13.7 Live: key in `netnl-bridge`, price id in the ConfigMap, digest bump (homelab #115), link redirect; checked live on 1 Dec 2026 for that day's four sessions
+
+## T14. Deletion request (Play Data safety: mail hallo@bazibo.nl)
+
+- [x] 14.1 `netnl-admin bazibo forget-devices --code CODE [--device ID] [--dry-run]`: only `bazibo_device` rows, masked code, audit row
+- [x] 14.2 Tests: `tests/netnl/test_netnl_bazibo_forget.py`
+- [x] 14.3 Runbook "Deletion request by mail" in `docs/how-to/supporter-webhook.md`; CHANGELOG
+- [ ] 14.4 Homelab digest bump

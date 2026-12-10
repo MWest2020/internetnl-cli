@@ -143,11 +143,20 @@ def parse_body(raw: bytes) -> tuple[str, bytes]:
     code, device = payload["code"], payload["device"]
     if not isinstance(code, str) or not isinstance(device, str):
         raise _Invalid()
+    raw = parse_device(device)
+    if raw is None:
+        raise _Invalid()
+    return code, raw
+
+
+def parse_device(device: str) -> bytes | None:
+    """A device id as the apps send it (32 hex characters, or a dashed
+    UUID) to its 16 bytes; `None` for anything else."""
     if _DEVICE_UUID_RE.fullmatch(device):
         device = device.replace("-", "")
     if not _DEVICE_HEX_RE.fullmatch(device):
-        raise _Invalid()
-    return code, bytes.fromhex(device)
+        return None
+    return bytes.fromhex(device)
 
 
 def device_hash(salt: bytes, device: bytes) -> str:
