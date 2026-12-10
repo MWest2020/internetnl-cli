@@ -301,6 +301,33 @@ limit SHALL live in process memory only. uvicorn's access log SHALL omit
 - THEN no log record and no database row contains the code, a device id or
   the client IP
 
+### Requirement: An operator can forget a code's devices on request
+
+`netnl-admin bazibo forget-devices --code CODE [--device ID] [--dry-run]`
+SHALL verify the code's signature and refuse (exit 1, nothing deleted) a
+code that does not verify, a code with neither a purchase row nor a device
+row, a malformed device id, and a device id not recorded for that code. It
+SHALL delete only `bazibo_device` rows of that code id (with `--device`,
+only the row whose keyed fingerprint matches), and SHALL NOT touch
+`bazibo_issuance`, `bazibo_revoked` or another code's rows, so the code
+stays valid and a later activation counts as a new device. It SHALL print
+the number of rows removed (with `--dry-run`: would remove, deleting
+nothing and writing no audit row) and the code masked to its last 4
+characters, never the code in full, and record one audit event
+`bazibo-forget-devices` carrying the code id, the scope and the count.
+
+#### Scenario: All devices of a code
+
+- WHEN a code with three devices is forgotten
+- THEN its device rows are gone, its purchase row and any revocation are
+  unchanged, another code's rows are unchanged, and the next activation of
+  the code succeeds as a new device
+
+#### Scenario: Unknown code
+
+- WHEN the code does not verify, or no purchase or device is recorded for it
+- THEN the command exits 1 with a message and deletes nothing
+
 ### Requirement: Activation CORS is limited to the Bazibo origins
 
 Replies on `/bazibo/*` SHALL carry `Cache-Control: no-store` and

@@ -395,7 +395,9 @@ misbruik af te remmen onthouden we heel kort, alleen in het werkgeheugen en
 nooit op schijf, hoe vaak een netwerkadres het in de laatste minuut
 probeerde. Je e-mailadres gebruiken we alleen om de code te sturen; we
 bewaren het niet. Het verzoek loopt via Cloudflare, dat je IP-adres ziet
-om het verkeer af te leveren; onze eigen server schrijft het niet op.
+om het verkeer af te leveren; onze eigen server schrijft het niet op. Wil
+je dat we de apparaatgegevens van je code wissen? Mail hallo@bazibo.nl; je
+code blijft daarna gewoon werken.
 
 *English.* When you enter your code, Bazibo asks our server once per
 browser whether the code is valid. For that, your browser makes up a random
@@ -409,7 +411,8 @@ we remember, briefly, in memory only and never on disk, how often a network
 address tried in the last minute. Your email address is used only to send
 the code; we do not keep it. The request travels through Cloudflare, which
 sees your IP address in order to deliver the traffic; our own server does
-not write it down.
+not write it down. Want us to delete the device data of your code? Mail
+hallo@bazibo.nl; your code keeps working afterwards.
 
 (Operator notes behind that text: the per-address limit keys on
 `CF-Connecting-IP`, which Cloudflare sets; on the Tailscale Funnel ingress
@@ -420,7 +423,8 @@ web server, so it does not appear in the access logs of bazibo.nl or GitHub
 Pages; Bazibo still accepts the older `?unlock=` form. See design.md O6.
 
 (Operator notes behind that text: device rows and purchase rows are kept
-for as long as the code exists; there is no expiry. uvicorn's access log
+for as long as the code exists; there is no expiry, except on request:
+`netnl-admin bazibo forget-devices`, under "Operator commands". uvicorn's access log
 skips `/bazibo/*`, and in the production topology its peer address is the
 cloudflared pod anyway. cloudflared at its default log level writes no
 per-request lines.)
@@ -497,12 +501,43 @@ kubectl -n netnl exec deploy/netnl -- netnl-admin bazibo mint            # print
 kubectl -n netnl exec deploy/netnl -- netnl-admin bazibo show <code-id>  # devices and revocation state
 kubectl -n netnl exec deploy/netnl -- netnl-admin bazibo revoke <code-id>
 kubectl -n netnl exec deploy/netnl -- netnl-admin bazibo unrevoke <code-id>
+kubectl -n netnl exec deploy/netnl -- netnl-admin bazibo forget-devices --code <code> [--device <id>] [--dry-run]
 ```
 
 `mint --mail --ref` prints only the transaction id and code id; it works
 while the feature is dormant, and it can take over a transaction the
 webhook recorded as undeliverable (no address) or parked. Plain `mint`
 prints the code and its links once; it is stored nowhere.
+
+**Deletion request by mail.** Bazibo's Play Data safety answer says a
+user can ask for deletion by mailing hallo@bazibo.nl. What we hold per code
+is the purchase row (transaction id, code id, state; no address) and the
+activation rows (code id, keyed device fingerprint, first/last-seen date).
+A request deletes the activation rows; the purchase row stays, so the child
+keeps the unlock.
+
+1. Check that the requester owns the code: they send the code (or the mail
+   it came in), and their address is the one the purchase mail went to
+   (the Stripe receipt, or BMC's sale notification). The code alone is
+   not proof: it may have been shared. If it does not match, ask; do not
+   delete.
+2. Count first:
+   `kubectl -n netnl exec deploy/netnl -- netnl-admin bazibo forget-devices --code <code> --dry-run`
+3. Delete: the same without `--dry-run` (`--device <id>` for only one
+   device, if they name it: 32 hex characters or a UUID). It prints
+   `removed N device rows for code ****abcd (code_id …)` and writes the
+   audit event `bazibo-forget-devices` (code id, scope, count).
+4. Reply that the device data is gone, that the code still works, and
+   that a device using it again is counted anew.
+
+It deletes only `bazibo_device` rows of that code: never the purchase
+(`bazibo_issuance`), a revocation (`bazibo_revoked`) or another code's
+rows. Because a device's place in the limit follows insertion order,
+forgetting devices frees their places. An invalid code, a code with no
+purchase and no devices, or a `--device` not recorded for that code exits 1
+and deletes nothing. The code is printed masked to its last 4 characters;
+passing it on the command line keeps it in the shell history of the machine
+you run `kubectl` from, so clear that line if it matters.
 
 **API poller (dormant).** `netnl-admin bazibo poll` reads BMC's legacy
 developer API (`GET /v1/extras`: `purchase_id`, `purchased_on`,

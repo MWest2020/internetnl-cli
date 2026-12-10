@@ -744,6 +744,45 @@ def count_bazibo_devices(conn: sqlite3.Connection, code_id: str) -> int:
     return int(row["n"])
 
 
+def count_bazibo_device_rows(
+    conn: sqlite3.Connection, code_id: str, device_hash: str | None = None
+) -> int:
+    """Rows `delete_bazibo_device_rows` would remove: all of a code's
+    devices, or only the one with `device_hash`."""
+    if device_hash is None:
+        return count_bazibo_devices(conn, code_id)
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM bazibo_device WHERE code_id = ? AND device_hash = ?",
+        (code_id, device_hash),
+    ).fetchone()
+    return int(row["n"])
+
+
+def delete_bazibo_device_rows(
+    conn: sqlite3.Connection, code_id: str, device_hash: str | None = None
+) -> int:
+    """`netnl-admin bazibo forget-devices`: delete a code's device rows (or
+    the one with `device_hash`) and nothing else. `bazibo_issuance` and
+    `bazibo_revoked` are not touched, so the code stays valid (or revoked)
+    and a later activation counts as a new device."""
+    if device_hash is None:
+        cur = conn.execute("DELETE FROM bazibo_device WHERE code_id = ?", (code_id,))
+    else:
+        cur = conn.execute(
+            "DELETE FROM bazibo_device WHERE code_id = ? AND device_hash = ?",
+            (code_id, device_hash),
+        )
+    return int(cur.rowcount)
+
+
+def bazibo_code_id_issued(conn: sqlite3.Connection, code_id: str) -> bool:
+    """Whether any purchase row carries this code id."""
+    row = conn.execute(
+        "SELECT 1 FROM bazibo_issuance WHERE code_id = ? LIMIT 1", (code_id,)
+    ).fetchone()
+    return row is not None
+
+
 def bazibo_device_rank(conn: sqlite3.Connection, code_id: str, row_id: int) -> int:
     """1-based position of this device among the code's devices, by
     insertion order. Accepted iff rank <= NETNL_BAZIBO_DEVICE_LIMIT."""

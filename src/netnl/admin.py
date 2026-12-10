@@ -79,6 +79,22 @@ def _build_parser():
         help="mail NETNL_BAZIBO_ALERT_TO once per transaction whose code was not delivered "
              "within NETNL_BAZIBO_ALERT_AFTER_MINUTES (CronJob)",
     )
+    forget = bz_sub.add_parser(
+        "forget-devices",
+        help="deletion request: delete the device rows of a code (or of one device); "
+             "the code and its purchase stay, so the unlock keeps working",
+    )
+    forget.add_argument(
+        "--code", required=True, metavar="CODE",
+        help="the full BZB1.… code from the purchase mail (printed back masked)",
+    )
+    forget.add_argument(
+        "--device", metavar="ID",
+        help="only this device id (32 hex characters, or a dashed UUID)",
+    )
+    forget.add_argument(
+        "--dry-run", action="store_true", help="print the count only; delete nothing",
+    )
     for name, text in (
         ("revoke", "revoke a code id (refused on every device from now on)"),
         ("unrevoke", "lift a revocation"),
@@ -337,6 +353,76 @@ def _bazibo_mint_mail(settings, args, now: datetime, stdout: IO[str], stderr: IO
     return 1
 
 
+def _mask_code(code: str) -> str:
+    """A code as it may appear in output: its last 4 characters only."""
+    return "****" + code[-4:]
+
+
+def _bazibo_forget_devices(conn, bz, args, now: datetime, stdout: IO[str], stderr: IO[str]) -> int:
+    """`bazibo forget-devices --code CODE [--device ID] [--dry-run]`: a
+    deletion request (hallo@bazibo.nl). Deletes `bazibo_device` rows of the
+    code, or of one device, and nothing else: the purchase row
+    (`bazibo_issuance`) and any revocation stay, so the code keeps working
+    and a later activation counts as a new device. The code is verified
+    first and never printed or stored in full; the input is never echoed.
+    """
+    from netnl import bazibo, bazibo_activation
+
+    code = args.code.strip()
+    verified = bazibo.verify(bz.public_key, code)
+    if verified is None:
+        print("error: --code is not a valid Bazibo code (paste the full BZB1.… code "
+              "from the purchase mail)", file=stderr)
+        return 1
+    code_id = verified.code_id_hex
+    masked = _mask_code(code)
+    hashed = None
+    if args.device is not None:
+        raw = bazibo_activation.parse_device(args.device.strip())
+        if raw is None:
+            print("error: --device must be 32 hex characters or a dashed UUID", file=stderr)
+            return 1
+        if bz.device_salt is None:
+            print("error: NETNL_BAZIBO_DEVICE_SALT is not set", file=stderr)
+            return 1
+        hashed = bazibo_activation.device_hash(bz.device_salt, raw)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not store.bazibo_code_id_issued(conn, code_id) and store.count_bazibo_devices(conn, code_id) == 0:
+            conn.execute("ROLLBACK")
+            print(f"error: unknown code {masked}: no purchase and no devices recorded for it",
+                  file=stderr)
+            return 1
+        if args.dry_run:
+            n = store.count_bazibo_device_rows(conn, code_id, hashed)
+        else:
+            n = store.delete_bazibo_device_rows(conn, code_id, hashed)
+        if hashed is not None and n == 0:
+            conn.execute("ROLLBACK")
+            print(f"error: that device is not recorded for code {masked}", file=stderr)
+            return 1
+        if args.dry_run:
+            conn.execute("ROLLBACK")
+        else:
+            store.record_audit(
+                conn, at=store.utcnow_iso(lambda: now), credential=None,
+                event="bazibo-forget-devices",
+                detail=f"code_id={code_id} scope={'device' if hashed else 'all'} removed={n}",
+            )
+            conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    rows = "row" if n == 1 else "rows"
+    if args.dry_run:
+        print(f"dry run: would remove {n} device {rows} for code {masked} (code_id {code_id})",
+              file=stdout)
+    else:
+        print(f"removed {n} device {rows} for code {masked} (code_id {code_id})", file=stdout)
+    return 0
+
+
 def _bazibo(conn, settings, args, now: datetime, stdout: IO[str], stderr: IO[str]) -> int:
     from netnl import bazibo
 
@@ -349,6 +435,8 @@ def _bazibo(conn, settings, args, now: datetime, stdout: IO[str], stderr: IO[str
         return _bazibo_poll(settings, now, stdout, stderr)
     if args.bazibo_command == "watch":
         return _bazibo_watch(conn, settings, now, stdout, stderr)
+    if args.bazibo_command == "forget-devices":
+        return _bazibo_forget_devices(conn, bz, args, now, stdout, stderr)
     if args.bazibo_command == "mint" and (args.mail or args.ref):
         return _bazibo_mint_mail(settings, args, now, stdout, stderr)
     if args.bazibo_command == "mint":

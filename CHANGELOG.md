@@ -16,6 +16,14 @@ All notable changes to this project are documented here. The format follows
   and mail always carry the same code. Rate-limited, `no-store`, a CSP of its
   own, the code never logged. On while `NETNL_STRIPE_API_KEY` is set
   (`NETNL_STRIPE_PRICE_ID`, `NETNL_BAZIBO_CLAIM_PER_MINUTE` optional).
+- `netnl-admin bazibo forget-devices --code CODE [--device ID] [--dry-run]`:
+  a deletion request by mail (hallo@bazibo.nl) without hand-written SQL.
+  Deletes the code's activation rows (`bazibo_device`), or one device's,
+  and nothing else: the purchase row and any revocation stay, so the code
+  keeps working and a later activation counts as a new device. Verifies
+  the code's signature, refuses an unknown code or device (exit 1), prints
+  the count with the code masked to its last 4 characters, writes one
+  audit row (`bazibo-forget-devices`); `--dry-run` only counts.
 - `netnl-stripe-setup --claim-redirect-only PLINK` points an existing
   Payment Link at the claim page and touches nothing else; new links get
   that redirect instead of the hosted confirmation.
