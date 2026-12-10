@@ -469,7 +469,15 @@ def _load_supporter(env: Mapping[str, str]) -> SupporterSettings | None:
 
 # --- Bazibo unlock codes (openspec/changes/add-bazibo-unlock) ---------------
 
-_BAZIBO_DEFAULT_ORIGINS = ("https://bazibo.nl", "https://mwest2020.github.io")
+# The Bazibo apps (Capacitor) serve their pages from their own origin: the
+# Android WebView from `https://localhost`, the iOS WKWebView from
+# `capacitor://localhost`. They count a code too (bazibo #174, Mark 10 Dec
+# 2026: "Mag, we tracken geen user-gebruik. codes voor unlock is een ander
+# verhaal"), so both are default origins. `capacitor://localhost` is the one
+# non-https origin an entry may name (`_BAZIBO_APP_SCHEME_ORIGINS`).
+_BAZIBO_APP_ORIGINS = ("https://localhost", "capacitor://localhost")
+_BAZIBO_APP_SCHEME_ORIGINS = frozenset({"capacitor://localhost"})
+_BAZIBO_DEFAULT_ORIGINS = ("https://bazibo.nl", "https://mwest2020.github.io", *_BAZIBO_APP_ORIGINS)
 
 # var -> (attribute, default)
 _BAZIBO_NUMERIC_DEFAULTS = {
@@ -878,10 +886,10 @@ def _load_bazibo(env: Mapping[str, str], *, supporter: SupporterSettings | None)
         if not origins:
             raise SettingsError("NETNL_BAZIBO_ALLOWED_ORIGINS must name at least one origin")
         for origin in origins:
-            if not _ORIGIN_RE.fullmatch(origin):
+            if not (_ORIGIN_RE.fullmatch(origin) or origin in _BAZIBO_APP_SCHEME_ORIGINS):
                 raise SettingsError(
                     "NETNL_BAZIBO_ALLOWED_ORIGINS entries must be bare https://host[:port] "
-                    f"origins: got {origin!r}"
+                    f"origins (or capacitor://localhost, the iOS app): got {origin!r}"
                 )
 
     return BaziboSettings(

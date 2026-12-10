@@ -543,7 +543,7 @@ The revocation list is the `bazibo_revoked` table (`code_id`, `reason` =
 | `NETNL_BAZIBO_DEVICE_LIMIT` | `10` | Devices per code. |
 | `NETNL_BAZIBO_AUTO_REVOKE_AT` | `100` | Distinct devices that revoke a code. |
 | `NETNL_BAZIBO_ACTIVATE_PER_MINUTE` | `10` | Per-address activation requests per minute. |
-| `NETNL_BAZIBO_ALLOWED_ORIGINS` | `https://bazibo.nl,https://mwest2020.github.io` | CORS origins. |
+| `NETNL_BAZIBO_ALLOWED_ORIGINS` | `https://bazibo.nl,https://mwest2020.github.io,https://localhost,capacitor://localhost` | CORS origins: the website, its old address, and the Bazibo Android (`https://localhost`) and iOS (`capacitor://localhost`) apps, which count a code too since bazibo #174. Entries are bare `https://host[:port]` origins; `capacitor://localhost` is the one other scheme allowed. |
 | `NETNL_BAZIBO_CLIENT_IP_HEADER` | `CF-Connecting-IP` | Header the rate limit keys on. |
 | `NETNL_BAZIBO_SMTP_HOST` | unset | Bazibo's own relay for the buyer's code mail. Unset: the bridge's `NETNL_SMTP_*` relay carries it. |
 | `NETNL_BAZIBO_SMTP_PORT` | `587` (`465` with `ssl`) | Only with a host. |

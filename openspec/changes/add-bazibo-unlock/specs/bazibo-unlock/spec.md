@@ -306,10 +306,20 @@ limit SHALL live in process memory only. uvicorn's access log SHALL omit
 Replies on `/bazibo/*` SHALL carry `Cache-Control: no-store` and
 `Vary: Origin`, and `Access-Control-Allow-Origin` echoing the request
 `Origin` only when it is exactly one of `NETNL_BAZIBO_ALLOWED_ORIGINS`
-(default `https://bazibo.nl,https://mwest2020.github.io`). The preflight
+(default `https://bazibo.nl,https://mwest2020.github.io,https://localhost,capacitor://localhost`;
+the last two are the Bazibo Android and iOS apps, which count a code too since
+bazibo #174). An entry SHALL be a bare `https://host[:port]` origin or exactly
+`capacitor://localhost`. The preflight
 SHALL allow only `POST, OPTIONS` and the `content-type` header, and no reply
 SHALL carry `Access-Control-Allow-Credentials`. Only `POST` and `OPTIONS`
 SHALL be registered on the path.
+
+#### Scenario: The apps' origins
+
+- WHEN the Android app (`Origin: https://localhost`) or the iOS app
+  (`Origin: capacitor://localhost`) sends the preflight and the POST
+- THEN both carry the CORS grant for that origin and the device is counted
+  like one from the website
 
 #### Scenario: Disallowed origin
 
