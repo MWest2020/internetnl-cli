@@ -164,7 +164,7 @@ the promise independent of the topology.
 | `NETNL_BAZIBO_DEVICE_LIMIT` | `10` | devices per code |
 | `NETNL_BAZIBO_AUTO_REVOKE_AT` | `100` | distinct devices that revoke a code |
 | `NETNL_BAZIBO_ACTIVATE_PER_MINUTE` | `10` | per-IP activation requests per minute |
-| `NETNL_BAZIBO_ALLOWED_ORIGINS` | `https://bazibo.nl,https://mwest2020.github.io` | CORS |
+| `NETNL_BAZIBO_ALLOWED_ORIGINS` | `https://bazibo.nl,https://mwest2020.github.io,https://localhost,capacitor://localhost` | CORS (the last two: the Android and iOS apps, bazibo #174) |
 | `NETNL_BAZIBO_CLIENT_IP_HEADER` | `CF-Connecting-IP` | rate-limit key header |
 
 Reused from the bridge: `NETNL_BMC_ACCEPT_TEST_MODE`,

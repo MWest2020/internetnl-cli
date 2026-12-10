@@ -183,6 +183,7 @@ def test_key_without_extra_is_dormant(supporter_env, fake_opener, clock, recordi
         (None, {"NETNL_BAZIBO_PUBLIC_KEY": bazibo.b64url_encode(b"\x01" * 32)}, "does not match"),
         (None, {"NETNL_BAZIBO_AUTO_REVOKE_AT": "10"}, "NETNL_BAZIBO_AUTO_REVOKE_AT"),
         (None, {"NETNL_BAZIBO_ALLOWED_ORIGINS": "http://bazibo.nl"}, "NETNL_BAZIBO_ALLOWED_ORIGINS"),
+        (None, {"NETNL_BAZIBO_ALLOWED_ORIGINS": "capacitor://evil.example"}, "NETNL_BAZIBO_ALLOWED_ORIGINS"),
     ],
 )
 def test_half_config_refused(bazibo_env, drop, add, needle):
@@ -659,7 +660,10 @@ def test_strict_body_parsing(act_client, body, bz_conn):
 
 
 def test_cors_preflight_and_origins(act_client):
-    for origin in ("https://bazibo.nl", "https://mwest2020.github.io"):
+    # the website, its old address, and the Android (https://localhost) and
+    # iOS (capacitor://localhost) apps (bazibo #174)
+    for origin in ("https://bazibo.nl", "https://mwest2020.github.io", "https://localhost",
+                   "capacitor://localhost"):
         pre = act_client.options("/bazibo/activate", headers={
             "Origin": origin, "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "content-type"})
@@ -673,6 +677,11 @@ def test_cors_preflight_and_origins(act_client):
         assert resp.headers["Vary"] == "Origin"
         assert "Access-Control-Allow-Credentials" not in resp.headers
 
+    for evil in ("https://evil.example", "capacitor://evil.example", "http://localhost",
+                 "ionic://localhost"):
+        pre = act_client.options("/bazibo/activate", headers={"Origin": evil})
+        assert "Access-Control-Allow-Origin" not in pre.headers, evil
+        assert _activate(act_client, _code(), _device(1), origin=evil).json() == {"error": "origin"}
     evil = "https://evil.example"
     pre = act_client.options("/bazibo/activate", headers={"Origin": evil})
     assert pre.status_code == 204
@@ -684,6 +693,12 @@ def test_cors_preflight_and_origins(act_client):
     # Only POST and OPTIONS exist on this path.
     assert act_client.get("/bazibo/activate").status_code == 501
     assert act_client.put("/bazibo/activate").status_code == 501
+
+
+def test_app_origins_can_be_named_explicitly(bazibo_env):
+    env = dict(bazibo_env)
+    env["NETNL_BAZIBO_ALLOWED_ORIGINS"] = "https://bazibo.nl, capacitor://localhost"
+    assert load(env).bazibo.allowed_origins == ("https://bazibo.nl", "capacitor://localhost")
 
 
 def test_per_ip_rate_limit(bz_client):
