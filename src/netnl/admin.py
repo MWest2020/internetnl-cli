@@ -387,22 +387,21 @@ def _bazibo_forget_devices(conn, bz, args, now: datetime, stdout: IO[str], stder
             return 1
         hashed = bazibo_activation.device_hash(bz.device_salt, raw)
 
+    # The transaction only decides; nothing is printed inside it, so a
+    # failing write to stdout/stderr can never trigger a second ROLLBACK.
     conn.execute("BEGIN IMMEDIATE")
     try:
         if not store.bazibo_code_id_issued(conn, code_id) and store.count_bazibo_devices(conn, code_id) == 0:
-            conn.execute("ROLLBACK")
-            print(f"error: unknown code {masked}: no purchase and no devices recorded for it",
-                  file=stderr)
-            return 1
-        if args.dry_run:
+            outcome, n = "unknown", 0
+        elif args.dry_run:
             n = store.count_bazibo_device_rows(conn, code_id, hashed)
+            outcome = "ok"
         else:
             n = store.delete_bazibo_device_rows(conn, code_id, hashed)
-        if hashed is not None and n == 0:
-            conn.execute("ROLLBACK")
-            print(f"error: that device is not recorded for code {masked}", file=stderr)
-            return 1
-        if args.dry_run:
+            outcome = "ok"
+        if outcome == "ok" and hashed is not None and n == 0:
+            outcome = "no-device"
+        if outcome != "ok" or args.dry_run:
             conn.execute("ROLLBACK")
         else:
             store.record_audit(
@@ -411,9 +410,17 @@ def _bazibo_forget_devices(conn, bz, args, now: datetime, stdout: IO[str], stder
                 detail=f"code_id={code_id} scope={'device' if hashed else 'all'} removed={n}",
             )
             conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
+    if outcome == "unknown":
+        print(f"error: unknown code {masked}: no purchase and no devices recorded for it",
+              file=stderr)
+        return 1
+    if outcome == "no-device":
+        print(f"error: that device is not recorded for code {masked}", file=stderr)
+        return 1
     rows = "row" if n == 1 else "rows"
     if args.dry_run:
         print(f"dry run: would remove {n} device {rows} for code {masked} (code_id {code_id})",

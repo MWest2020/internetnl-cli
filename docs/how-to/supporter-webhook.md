@@ -533,7 +533,10 @@ keeps the unlock.
 It deletes only `bazibo_device` rows of that code: never the purchase
 (`bazibo_issuance`), a revocation (`bazibo_revoked`) or another code's
 rows. Because a device's place in the limit follows insertion order,
-forgetting devices frees their places. An invalid code, a code with no
+forgetting devices frees their places, and it lowers the count toward
+automatic revocation too: a code that reaches `NETNL_BAZIBO_AUTO_REVOKE_AT`
+(100) distinct devices again after a forget is revoked again, even one you
+unrevoked by hand before. An invalid code, a code with no
 purchase and no devices, or a `--device` not recorded for that code exits 1
 and deletes nothing. The code is printed masked to its last 4 characters;
 passing it on the command line keeps it in the shell history of the machine

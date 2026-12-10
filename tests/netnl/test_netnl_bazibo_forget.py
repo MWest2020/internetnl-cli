@@ -173,3 +173,87 @@ def test_the_code_is_never_printed_or_stored_in_full(bazibo_env, act_client, con
     assert admin._mask_code(code) == "****" + code[-4:]
     for detail in _audit(conn):
         assert re.fullmatch(rf"code_id={code_id} scope=(all|device) removed=\d+", detail)
+
+
+# --- review round 1 -----------------------------------------------------------------
+
+
+def test_dry_run_refuses_an_unknown_code_or_device_too(bazibo_env, act_client, conn):
+    good = _code()
+    rc, out, err = run(bazibo_env, "--code", good, "--dry-run")
+    assert rc == 1 and out == "" and err.startswith("error: unknown code")
+    code, _ = mint(bazibo_env)
+    _activate(act_client, code, _device(1))
+    rc, out, err = run(bazibo_env, "--code", code, "--device", _device(2), "--dry-run")
+    assert rc == 1 and out == "" and err.startswith("error: that device is not recorded")
+    assert _audit(conn) == []
+
+
+def test_device_needs_the_salt(bazibo_env):
+    env = {k: v for k, v in bazibo_env.items()
+           if k not in ("NETNL_BAZIBO_EXTRA_ID", "NETNL_BAZIBO_DEVICE_SALT")}
+    code, _ = mint(env)
+    rc, out, err = run(env, "--code", code, "--device", _device(1))
+    assert rc == 1 and out == "" and err == "error: NETNL_BAZIBO_DEVICE_SALT is not set\n"
+    assert run(env, "--code", code)[0] == 0  # the whole code needs no salt
+
+
+def test_a_failure_after_the_delete_rolls_it_back(bazibo_env, act_client, conn, monkeypatch):
+    code, code_id = mint(bazibo_env)
+    for n in (1, 2):
+        _activate(act_client, code, _device(n))
+
+    def boom(*a, **kw):
+        raise RuntimeError("audit down")
+
+    monkeypatch.setattr(store, "record_audit", boom)
+    with pytest.raises(RuntimeError):
+        run(bazibo_env, "--code", code)
+    assert store.count_bazibo_devices(conn, code_id) == 2
+
+
+def test_no_transaction_is_left_open(bazibo_env, act_client):
+    settings = load(bazibo_env)
+    c = store.connect(settings.db)
+    store.migrate(c)
+    code, _ = mint(bazibo_env)
+    _activate(act_client, code, _device(1))
+    for argv in (("--code", _code()), ("--code", code, "--device", _device(5)),
+                 ("--code", code, "--dry-run"), ("--code", code)):
+        args = admin._build_parser().parse_args(["bazibo", "forget-devices", *argv])
+        admin._bazibo_forget_devices(c, settings.bazibo, args, act_client.app.state.now(),
+                                     io.StringIO(), io.StringIO())
+        assert not c.in_transaction
+    c.close()
+
+
+def test_a_failing_print_does_not_mask_the_error(bazibo_env, act_client):
+    settings = load(bazibo_env)
+    c = store.connect(settings.db)
+    store.migrate(c)
+
+    class Broken(io.StringIO):
+        def write(self, _):
+            raise BrokenPipeError()
+
+    args = admin._build_parser().parse_args(["bazibo", "forget-devices", "--code", _code()])
+    with pytest.raises(BrokenPipeError):
+        admin._bazibo_forget_devices(c, settings.bazibo, args, act_client.app.state.now(),
+                                     Broken(), Broken())
+    c.close()
+
+
+def test_forgetting_lowers_the_count_toward_auto_revoke(bazibo_env, conn, clock):
+    # Documented in the runbook: an unrevoked code that reaches the
+    # threshold again after a forget is revoked again.
+    from netnl import bazibo_activation
+
+    env = dict(bazibo_env, NETNL_BAZIBO_DEVICE_LIMIT="1", NETNL_BAZIBO_AUTO_REVOKE_AT="3")
+    bz = load(env).bazibo
+    code, code_id = mint(env)
+    rec = lambda n: bazibo_activation.record_activation(  # noqa: E731
+        conn, bz, code_id, bytes.fromhex(_device(n)), clock())
+    assert [rec(n) for n in (1, 2, 3)] == ["ok", "limit", "revoked"]
+    assert admin.main(["bazibo", "unrevoke", code_id], env=env) == 0
+    assert run(env, "--code", code, "--device", _device(3))[0] == 0
+    assert rec(4) == "revoked"
