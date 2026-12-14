@@ -63,7 +63,7 @@ DEFAULT_AUTH_FAILURES_PER_MINUTE = 10
 # issuance cap leaves them out). A `ref` row is `admin-ref-<ref>`, a plain one
 # `admin-<code_id>`: a hex code id never starts with "ref-", so a `ref` can
 # never name (and replay) a plain mint's row.
-TXN_PREFIX = "admin-"
+TXN_PREFIX = store.ADMIN_TXN_PREFIX
 REF_PREFIX = TXN_PREFIX + "ref-"
 # Always used with fullmatch: `$` would also accept a trailing newline.
 _HEX64 = re.compile(r"[0-9a-f]{64}")

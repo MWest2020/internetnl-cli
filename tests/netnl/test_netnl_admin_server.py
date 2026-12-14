@@ -16,7 +16,8 @@ from starlette.testclient import TestClient
 from netnl import admin_server, api, bazibo, store
 from netnl.settings import load
 
-from test_netnl_bazibo import TEST_PUB, bazibo_env  # noqa: F401
+from conftest import post_webhook
+from test_netnl_bazibo import TEST_PUB, bazibo_env, bz_app, bz_client, bz_conn, extra_payload  # noqa: F401
 
 TOKEN = "a" * 64
 TOKEN_HASH = hashlib.sha256(TOKEN.encode()).hexdigest()
@@ -260,3 +261,31 @@ def test_the_public_facade_has_no_admin_route(bazibo_env, fake_opener, clock):
     r = TestClient(app).post("/bazibo/admin/mint", headers=AUTH)
     # The facade answers unknown paths in its own v2 error shape (501).
     assert r.status_code in (404, 405, 501) and "code" not in r.json()
+
+
+def test_a_webhook_cannot_use_the_reserved_admin_prefix(bz_client, bz_conn, recording_sender):
+    """A (signed) BMC delivery whose transaction id starts with `admin-` would
+    escape the buyers' cap and eat the operator's caps: ignored, nothing
+    written, nothing mailed."""
+    for txn in ("admin-1", "admin-ref-pilot"):
+        resp = post_webhook(bz_client, extra_payload(txn=txn))
+        assert resp.status_code == 200 and resp.json() == {"status": "ignored"}
+    assert bz_conn.execute("SELECT COUNT(*) FROM bazibo_issuance").fetchone()[0] == 0
+    assert bz_conn.execute("SELECT COUNT(*) FROM bazibo_watch").fetchone()[0] == 0
+    assert recording_sender.sent == []
+
+
+def test_the_cli_cannot_use_the_reserved_admin_prefix(bazibo_env, recording_sender):
+    import io
+
+    from netnl import admin
+
+    err = io.StringIO()
+    rc = admin.main(["bazibo", "mint", "--mail", "buyer@example.org", "--ref", "admin-ref-x"],
+                    stdout=io.StringIO(), stderr=err, env=bazibo_env)
+    assert rc == 1 and "ignored" in err.getvalue()
+
+
+def test_count_admin_refuses_an_empty_prefix(conn):
+    with pytest.raises(ValueError):
+        store.count_admin_bazibo_issuances_since(conn, "", "2026-01-01T00:00:00+00:00")

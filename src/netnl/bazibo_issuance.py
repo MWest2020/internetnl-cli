@@ -175,6 +175,12 @@ def _process(
     cfg = settings.supporter
     bz = settings.bazibo
     assert cfg is not None and bz is not None
+    # `admin-` belongs to `netnl-admin-serve`: such a row would escape the
+    # buyers' hourly cap and eat the operator's caps. No real BMC, Stripe or
+    # poller id has it; refuse before anything is written.
+    if delivery.transaction_id.startswith(store.ADMIN_TXN_PREFIX):
+        _logger.warning("event=ignored decision=reserved_txn_prefix")
+        return "ignored", ""
 
     conn = store.connect(settings.db)
     try:

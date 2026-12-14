@@ -540,7 +540,8 @@ curl -sS -X POST https://netnl-admin.<tailnet>.ts.net/bazibo/admin/revoke \
   `admin-<code_id>`, and an audit row `bazibo-admin-mint`. Logs carry the
   code id only, never the code or the token. Admin rows never count toward
   the buyers' hourly cap (`NETNL_SUPPORTER_MAX_PER_HOUR`), so operator mints
-  cannot block a paying buyer.
+  cannot block a paying buyer. The prefix `admin-` is reserved: a BMC webhook,
+  the poller or `mint --ref` with such a transaction id is ignored.
 - **`ref`** (optional, `[a-z0-9][a-z0-9._-]{0,63}`, no names or addresses):
   the same `ref` always answers the same code (`"replayed": true`), so a
   script that lost the response retries without minting a second code.
