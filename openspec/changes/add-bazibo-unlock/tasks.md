@@ -115,3 +115,10 @@
 - [x] 14.2 Tests: `tests/netnl/test_netnl_bazibo_forget.py`
 - [x] 14.3 Runbook "Deletion request by mail" in `docs/how-to/supporter-webhook.md`; CHANGELOG
 - [ ] 14.4 Homelab digest bump
+
+## T15. Mint without a kubeconfig (Mark, 14 Dec 2026: jumpy may not come back)
+
+- [x] 15.1 `netnl-admin-serve` (`netnl/admin_server.py`): mint and revoke, token by SHA-256, caps, `ref` idempotency
+- [x] 15.2 Tests: `tests/netnl/test_netnl_admin_server.py`
+- [x] 15.3 Runbook "Mint without a kubeconfig" in `docs/how-to/supporter-webhook.md`; CHANGELOG
+- [ ] 15.4 Homelab: `netnl-admin` Deployment, Service, tailnet-only Ingress, NetworkPolicy; digest bump

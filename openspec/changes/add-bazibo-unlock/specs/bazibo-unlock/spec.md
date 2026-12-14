@@ -328,6 +328,32 @@ characters, never the code in full, and record one audit event
 - WHEN the code does not verify, or no purchase or device is recorded for it
 - THEN the command exits 1 with a message and deletes nothing
 
+### Requirement: An operator can mint and revoke without a kubeconfig
+
+`netnl-admin-serve` SHALL offer `POST /bazibo/admin/mint` and `POST
+/bazibo/admin/revoke` in a process separate from the public facade. Every
+request SHALL carry a bearer token whose SHA-256 equals
+`NETNL_BAZIBO_ADMIN_TOKEN_SHA256`; without a valid hash the routes SHALL
+answer 503 and the server SHALL still start. A mint SHALL write the normal
+`bazibo_issuance` row and an audit row, SHALL answer the same code for a
+repeated `ref`, and SHALL be capped per hour and per day counted from the
+database. Logs SHALL carry the code id, never the code or the token. The
+public facade SHALL have no admin route.
+
+#### Scenario: A watcher retries after a lost response
+
+- WHEN a mint with `ref` `app-review-1` succeeded but the caller lost the
+  response, and the caller sends the same request again
+- THEN the answer carries the same code, marked `replayed`, and no second
+  issuance row exists
+
+#### Scenario: A wrong token
+
+- WHEN a request carries a token whose hash does not match
+- THEN it is refused with 401 and nothing is minted; after
+  `NETNL_BAZIBO_ADMIN_AUTH_FAILURES_PER_MINUTE` failures every request gets
+  429 until the minute is over
+
 ### Requirement: Activation CORS is limited to the Bazibo origins
 
 Replies on `/bazibo/*` SHALL carry `Cache-Control: no-store` and

@@ -691,10 +691,36 @@ def bazibo_session_rows(conn: sqlite3.Connection, txn_id: str) -> list[sqlite3.R
     ).fetchall()
 
 
+# `bazibo_issuance.txn_id` prefix reserved for `netnl-admin-serve`. External
+# transaction ids (BMC webhook, poller, `mint --ref`) never start with it:
+# `bazibo_issuance._process` refuses them (they would escape the buyers' cap
+# below and eat the admin caps).
+ADMIN_TXN_PREFIX = "admin-"
+
+
 def count_bazibo_issuances_since(conn: sqlite3.Connection, cutoff_iso: str) -> int:
+    """The buyers' hourly cap (`NETNL_SUPPORTER_MAX_PER_HOUR`). Codes minted
+    through `netnl-admin-serve` (`admin-*`) have their own caps and never
+    count here, so operator mints cannot block a paying buyer."""
     row = conn.execute(
-        "SELECT COUNT(*) AS n FROM bazibo_issuance WHERE created_at >= ?",
-        (cutoff_iso,),
+        "SELECT COUNT(*) AS n FROM bazibo_issuance WHERE created_at >= ? "
+        "AND txn_id NOT GLOB ?",
+        (cutoff_iso, ADMIN_TXN_PREFIX + "*"),
+    ).fetchone()
+    return int(row["n"])
+
+
+def count_admin_bazibo_issuances_since(
+    conn: sqlite3.Connection, prefix: str, cutoff_iso: str
+) -> int:
+    """Codes minted through `netnl-admin-serve` (`txn_id` starting with
+    `prefix`) at or after `cutoff_iso`: its hourly and daily cap, counted
+    from the database so a restart does not reset it."""
+    if not prefix or any(ch in prefix for ch in "*?[]"):
+        raise ValueError("prefix must be non-empty, without GLOB metacharacters")
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM bazibo_issuance WHERE txn_id GLOB ? AND created_at >= ?",
+        (prefix + "*", cutoff_iso),
     ).fetchone()
     return int(row["n"])
 
