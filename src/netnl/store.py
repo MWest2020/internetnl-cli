@@ -699,6 +699,21 @@ def count_bazibo_issuances_since(conn: sqlite3.Connection, cutoff_iso: str) -> i
     return int(row["n"])
 
 
+def count_admin_bazibo_issuances_since(
+    conn: sqlite3.Connection, prefix: str, cutoff_iso: str
+) -> int:
+    """Codes minted through `netnl-admin-serve` (`txn_id` starting with
+    `prefix`) at or after `cutoff_iso`: its hourly and daily cap, counted
+    from the database so a restart does not reset it."""
+    if any(ch in prefix for ch in "*?[]"):
+        raise ValueError("prefix contains GLOB metacharacters")
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM bazibo_issuance WHERE txn_id GLOB ? AND created_at >= ?",
+        (prefix + "*", cutoff_iso),
+    ).fetchone()
+    return int(row["n"])
+
+
 def bazibo_revocation(conn: sqlite3.Connection, code_id: str) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT * FROM bazibo_revoked WHERE code_id = ?", (code_id,)

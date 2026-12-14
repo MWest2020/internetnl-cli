@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `netnl-admin-serve`: the operator's Bazibo mint and revoke over HTTP
+  (`POST /bazibo/admin/mint`, `POST /bazibo/admin/revoke`) in a separate
+  process meant for a tailnet-only pod, so a code can be minted without a
+  kubeconfig. Bearer token checked against `NETNL_BAZIBO_ADMIN_TOKEN_SHA256`
+  (off without it), the normal issuance record (`admin-<ref>`), idempotent by
+  `ref`, capped per hour and day from the database, failed tokens capped per
+  minute, code ids only in logs.
 - `GET /bazibo/claim?session_id=cs_…`: the Bazibo code on screen right after
   a Stripe Payment Link checkout, with an unlock button, the QR and "we also
   mailed it", in Dutch and English (`add-bazibo-unlock` D14). The session is

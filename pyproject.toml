@@ -9,6 +9,7 @@ readme = "README.md"
 internetnl = "internetnl_cli.cli:main"
 netnl-serve = "netnl.server:main"
 netnl-admin = "netnl.admin:main"
+netnl-admin-serve = "netnl.admin_server:main"
 netnl-stripe-setup = "netnl.stripe_setup:main"
 
 [project.optional-dependencies]
