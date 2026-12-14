@@ -121,4 +121,4 @@
 - [x] 15.1 `netnl-admin-serve` (`netnl/admin_server.py`): mint and revoke, token by SHA-256, caps, `ref` idempotency
 - [x] 15.2 Tests: `tests/netnl/test_netnl_admin_server.py`
 - [x] 15.3 Runbook "Mint without a kubeconfig" in `docs/how-to/supporter-webhook.md`; CHANGELOG
-- [ ] 15.4 Homelab: `netnl-admin` Deployment, Service, tailnet-only Ingress, NetworkPolicy; digest bump
+- [x] 15.4 Homelab: `netnl-admin` Deployment, Service, tailnet-only Ingress, NetworkPolicy; digest bump (homelab #127, sha-eb17a75); test code verified and revoked 14 Dec 2026
