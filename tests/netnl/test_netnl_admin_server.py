@@ -89,7 +89,7 @@ def test_ref_makes_a_mint_idempotent(client, conn, clock):
 
 @pytest.mark.parametrize("body", [
     {"ref": "Has Spaces"}, {"ref": "UPPER"}, {"ref": ""}, {"ref": 5}, {"ref": "x" * 65},
-    {"ref": "ok", "mail": "a@b.c"}, [1, 2],
+    {"ref": "ok", "mail": "a@b.c"}, [1, 2], {"ref": "pilot-1\n"},
 ])
 def test_bad_bodies_are_refused_and_mint_nothing(client, conn, body):
     r = client.post("/bazibo/admin/mint", headers=AUTH, json=body)
@@ -101,6 +101,23 @@ def test_not_json_and_oversized(client):
     assert client.post("/bazibo/admin/mint", headers=AUTH, content=b"{nope").status_code == 400
     big = b'{"ref": "' + b"a" * 2000 + b'"}'
     assert client.post("/bazibo/admin/mint", headers=AUTH, content=big).status_code == 413
+    deep = b"[" * 100000 + b"]" * 100000
+    assert client.post("/bazibo/admin/mint", headers=AUTH, content=deep).status_code == 413
+
+
+def test_a_ref_can_never_replay_a_plain_mint(client, conn):
+    plain = client.post("/bazibo/admin/mint", headers=AUTH).json()
+    other = client.post("/bazibo/admin/mint", headers=AUTH, json={"ref": plain["code_id"]}).json()
+    assert other["replayed"] is False and other["code"] != plain["code"]
+    txns = sorted(r[0] for r in conn.execute("SELECT txn_id FROM bazibo_issuance"))
+    assert txns == sorted([f"admin-{plain['code_id']}", f"admin-ref-{plain['code_id']}"])
+
+
+def test_a_ref_row_without_a_code_id_is_refused_not_a_crash(client, conn, clock):
+    at = store.utcnow_iso(clock)
+    store.insert_bazibo_issuance(conn, txn_id="admin-ref-broken", code_id="", state="undeliverable",
+                                 attempts=0, created_at=at, updated_at=at)
+    assert client.post("/bazibo/admin/mint", headers=AUTH, json={"ref": "broken"}).status_code == 409
 
 
 @pytest.mark.parametrize("headers", [
@@ -121,6 +138,21 @@ def test_failed_auth_is_capped_per_minute_even_for_the_right_token(admin_env, cl
         assert client.post("/bazibo/admin/mint", headers={"Authorization": "Bearer x"}).status_code == 401
     assert client.post("/bazibo/admin/mint", headers=AUTH).status_code == 429
     mono.t += 61
+    assert client.post("/bazibo/admin/mint", headers=AUTH).status_code == 200
+
+
+def test_failure_window_slides(admin_env, clock):
+    """A valid request does not anchor the window, and no burst of twice the
+    limit fits across a minute boundary."""
+    mono = Mono()
+    client = _client(admin_env, clock, mono)
+    assert client.post("/bazibo/admin/mint", headers=AUTH).status_code == 200
+    mono.t += 59
+    for _ in range(admin_server.DEFAULT_AUTH_FAILURES_PER_MINUTE):
+        client.post("/bazibo/admin/mint", headers={"Authorization": "Bearer x"})
+    mono.t += 2  # 61 s after the valid request, 2 s after the failures
+    assert client.post("/bazibo/admin/mint", headers={"Authorization": "Bearer x"}).status_code == 429
+    mono.t += 59
     assert client.post("/bazibo/admin/mint", headers=AUTH).status_code == 200
 
 
@@ -148,16 +180,17 @@ def test_without_the_signing_key_the_routes_are_off(settings_env, clock):
 def test_hourly_and_daily_caps_count_from_the_database(admin_env, clock, conn):
     env = dict(admin_env, **{admin_server.PER_HOUR_ENV: "2", admin_server.PER_DAY_ENV: "3"})
     client = _client(env, clock)
-    assert [client.post("/bazibo/admin/mint", headers=AUTH).status_code for _ in range(3)] == [200, 200, 429]
+    first = client.post("/bazibo/admin/mint", headers=AUTH, json={"ref": "kept"}).json()
+    assert [client.post("/bazibo/admin/mint", headers=AUTH).status_code for _ in range(2)] == [200, 429]
+    # A replay of an existing ref is not a new code and passes the cap.
+    again = client.post("/bazibo/admin/mint", headers=AUTH, json={"ref": "kept"}).json()
+    assert again["replayed"] is True and again["code"] == first["code"]
     # A restart does not reset the cap.
     assert _client(env, clock).post("/bazibo/admin/mint", headers=AUTH).status_code == 429
     clock.advance(3601)
     assert client.post("/bazibo/admin/mint", headers=AUTH).status_code == 200
     clock.advance(3601)
     assert client.post("/bazibo/admin/mint", headers=AUTH).json() == {"error": "cap"}  # 3 in a day
-    # A replay of an existing ref is not a new code and passes the cap.
-    first_id = conn.execute("SELECT txn_id FROM bazibo_issuance ORDER BY id LIMIT 1").fetchone()[0]
-    assert first_id.startswith("admin-")
     clock.advance(86400)
     assert client.post("/bazibo/admin/mint", headers=AUTH).status_code == 200
 
@@ -172,12 +205,24 @@ def test_cap_ignores_codes_from_other_paths(admin_env, clock, conn):
     assert _client(env, clock).post("/bazibo/admin/mint", headers=AUTH).status_code == 200
 
 
-@pytest.mark.parametrize("bad", [{"PER_HOUR_ENV": "0"}, {"PER_DAY_ENV": "x"}])
-def test_bad_cap_settings_refuse_to_start(admin_env, bad):
-    env = dict(admin_env)
-    for k, v in bad.items():
-        env[getattr(admin_server, k)] = v
-    assert admin_server.main(env=env, run=lambda app: None) == 1
+@pytest.mark.parametrize("bad", [
+    {admin_server.PER_HOUR_ENV: "0"}, {admin_server.PER_DAY_ENV: "x"},
+    {"NETNL_ADMIN_PORT": "x"}, {"NETNL_ADMIN_PORT": "70000"}, {"NETNL_ADMIN_PORT": "0"},
+])
+def test_bad_settings_refuse_to_start(admin_env, bad):
+    assert admin_server.main(env=dict(admin_env, **bad), run=lambda app: None) == 1
+
+
+def test_admin_mints_never_count_toward_the_buyers_cap(client, conn, clock):
+    for _ in range(3):
+        client.post("/bazibo/admin/mint", headers=AUTH)
+    client.post("/bazibo/admin/mint", headers=AUTH, json={"ref": "r1"})
+    cutoff = store.utcnow_iso(lambda: clock() - timedelta(hours=1))
+    assert store.count_bazibo_issuances_since(conn, cutoff) == 0
+    at = store.utcnow_iso(clock)
+    store.insert_bazibo_issuance(conn, txn_id="cs_live_1", code_id="3" * 20, state="delivered",
+                                 attempts=1, created_at=at, updated_at=at)
+    assert store.count_bazibo_issuances_since(conn, cutoff) == 1
 
 
 def test_main_builds_the_app(admin_env):
@@ -192,9 +237,11 @@ def test_revoke(client, conn):
     assert r.status_code == 200 and r.json() == {"code_id": code_id, "revoked": True}
     assert store.bazibo_revocation(conn, code_id)["reason"] == "manual"
     assert client.post("/bazibo/admin/revoke", headers=AUTH, json={"code_id": code_id}).status_code == 409
-    for body in ({}, {"code_id": "xyz"}, {"code_id": code_id, "x": 1}):
+    for body in ({}, {"code_id": "xyz"}, {"code_id": code_id, "x": 1}, {"code_id": "0" * 20 + "\n"}):
         assert client.post("/bazibo/admin/revoke", headers=AUTH, json=body).status_code == 400
     assert client.post("/bazibo/admin/revoke", json={"code_id": code_id}).status_code == 401
+    audit = [r["detail"] for r in conn.execute("SELECT detail FROM audit WHERE event = 'bazibo-revoke'")]
+    assert audit == [f"code_id={code_id}"]
 
 
 def test_logs_carry_the_code_id_never_the_code_or_token(client, caplog):

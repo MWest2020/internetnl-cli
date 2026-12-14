@@ -17,7 +17,7 @@ facade's port) can reach it. On top of that:
   the server still starts (it never crash-loops over configuration);
 - minting is capped per hour and per day, counted from the database so a
   restart does not reset it; failed authentications are capped per minute;
-- a mint writes the normal `bazibo_issuance` row (`txn_id` `admin-<ref>`
+- a mint writes the normal `bazibo_issuance` row (`txn_id` `admin-ref-<ref>`
   or `admin-<code_id>`) and an audit row, exactly like `netnl-admin bazibo
   mint`; logs and the audit carry the code id only, never the code;
 - `ref` makes a mint idempotent: the same `ref` answers the same code
@@ -35,11 +35,14 @@ import re
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Mapping
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from netnl import bazibo, store
 from netnl.errors import SettingsError
@@ -56,10 +59,16 @@ DEFAULT_PER_HOUR = 20
 DEFAULT_PER_DAY = 60
 DEFAULT_AUTH_FAILURES_PER_MINUTE = 10
 
+# Every admin row starts with TXN_PREFIX (the cap counts them, the public
+# issuance cap leaves them out). A `ref` row is `admin-ref-<ref>`, a plain one
+# `admin-<code_id>`: a hex code id never starts with "ref-", so a `ref` can
+# never name (and replay) a plain mint's row.
 TXN_PREFIX = "admin-"
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_REF = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-_CODE_ID = re.compile(r"^[0-9a-f]{20}$")
+REF_PREFIX = TXN_PREFIX + "ref-"
+# Always used with fullmatch: `$` would also accept a trailing newline.
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_REF = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_CODE_ID = re.compile(r"[0-9a-f]{20}")
 _MAX_BODY = 1024
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -79,29 +88,28 @@ def _int_env(env: Mapping[str, str], name: str, default: int) -> int:
 
 
 class _FailureWindow:
-    """Failed authentications in the current minute, process-wide."""
+    """Failed authentications in the last 60 seconds (sliding), process-wide."""
 
     def __init__(self, limit: int, clock: Callable[[], float] = time.monotonic) -> None:
         self.limit = limit
         self._clock = clock
         self._lock = threading.Lock()
-        self._start = 0.0
-        self._count = 0
+        self._times: deque[float] = deque()
 
-    def _roll(self) -> None:
-        now = self._clock()
-        if now - self._start >= 60:
-            self._start, self._count = now, 0
+    def _expire(self, now: float) -> None:
+        while self._times and now - self._times[0] >= 60:
+            self._times.popleft()
 
     def blocked(self) -> bool:
         with self._lock:
-            self._roll()
-            return self._count >= self.limit
+            self._expire(self._clock())
+            return len(self._times) >= self.limit
 
     def record(self) -> None:
         with self._lock:
-            self._roll()
-            self._count += 1
+            now = self._clock()
+            self._expire(now)
+            self._times.append(now)
 
 
 def _reply(status: int, body: dict) -> JSONResponse:
@@ -119,7 +127,7 @@ def create_admin_app(
     clock = now or (lambda: datetime.now(timezone.utc))
 
     raw_hash = env.get(TOKEN_HASH_ENV, "").strip().lower()
-    token_hash = raw_hash if _HEX64.match(raw_hash) else None
+    token_hash = raw_hash if _HEX64.fullmatch(raw_hash) else None
     if raw_hash and token_hash is None:
         log.error("event=bazibo-admin-config error=%s-not-64-hex routes=off", TOKEN_HASH_ENV)
     per_hour = _int_env(env, PER_HOUR_ENV, DEFAULT_PER_HOUR)
@@ -159,16 +167,21 @@ def create_admin_app(
         return None
 
     async def _body(request: Request) -> dict | JSONResponse:
-        raw = await request.body()
-        if len(raw) > _MAX_BODY:
-            return _reply(413, {"error": "too-large"})
+        raw = bytearray()
+        try:
+            async for chunk in request.stream():
+                raw.extend(chunk)
+                if len(raw) > _MAX_BODY:
+                    return _reply(413, {"error": "too-large"})
+        except ClientDisconnect:
+            return _reply(400, {"error": "invalid"})
         if not raw.strip():
             return {}
         import json
 
         try:
-            data = json.loads(raw)
-        except ValueError:
+            data = json.loads(bytes(raw))
+        except (ValueError, RecursionError):
             return _reply(400, {"error": "invalid"})
         if not isinstance(data, dict):
             return _reply(400, {"error": "invalid"})
@@ -185,62 +198,72 @@ def create_admin_app(
         if set(data) - {"ref"}:
             return _reply(400, {"error": "invalid"})
         ref = data.get("ref")
-        if ref is not None and (not isinstance(ref, str) or not _REF.match(ref)):
+        if ref is not None and (not isinstance(ref, str) or not _REF.fullmatch(ref)):
             return _reply(400, {"error": "invalid-ref"})
-        from starlette.concurrency import run_in_threadpool
-
         return await run_in_threadpool(_mint, ref)
 
     def _mint(ref: str | None) -> JSONResponse:
+        """The cap check, the replay lookup and the insert run in one
+        `BEGIN IMMEDIATE` transaction: another process on the same file
+        (a CronJob, the CLI) cannot slip in between."""
         bz = settings.bazibo
-        moment = clock()
-        at = store.utcnow_iso(lambda: moment)
         with write_lock:
             conn = store.connect(settings.db)
             try:
-                if ref is not None:
-                    row = store.find_bazibo_issuance(conn, TXN_PREFIX + ref)
-                    if row is not None:
-                        code_id = bytes.fromhex(row["code_id"])
-                        code = bazibo.mint(
-                            bz.signing_seed, day=bazibo.day_from_iso(row["created_at"]),
-                            code_id=code_id,
-                        )
-                        log.info("event=bazibo-admin-mint code_id=%s replayed=1", row["code_id"])
-                        return _issued(code, row["code_id"], replayed=True)
-                hour = store.count_admin_bazibo_issuances_since(
-                    conn, TXN_PREFIX, store.utcnow_iso(lambda: moment - timedelta(hours=1))
-                )
-                day = store.count_admin_bazibo_issuances_since(
-                    conn, TXN_PREFIX, store.utcnow_iso(lambda: moment - timedelta(days=1))
-                )
-                if hour >= per_hour or day >= per_day:
-                    log.warning("event=bazibo-admin-mint-capped hour=%d day=%d", hour, day)
-                    return _reply(429, {"error": "cap"})
-                code_id = bazibo.new_code_id()
-                code = bazibo.mint(bz.signing_seed, day=bazibo.day_number(moment), code_id=code_id)
-                if bazibo.verify(bz.public_key, code) is None:  # never hand out a code Bazibo refuses
-                    log.error("event=bazibo-admin-mint error=self-verify-failed")
-                    return _reply(500, {"error": "internal"})
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    store.insert_bazibo_issuance(
-                        conn, txn_id=TXN_PREFIX + (ref or code_id.hex()), code_id=code_id.hex(),
-                        state=store.SUPPORTER_DELIVERED, attempts=1, created_at=at, updated_at=at,
-                    )
-                    store.record_audit(
-                        conn, at=at, credential=None, event="bazibo-admin-mint",
-                        detail=f"code_id={code_id.hex()}" + (f" ref={ref}" if ref else ""),
-                    )
-                    conn.execute("COMMIT")
+                    reply, code_id = _mint_locked(conn, bz, ref)
+                    conn.execute("COMMIT" if code_id else "ROLLBACK")
                 except BaseException:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK")
                     raise
             finally:
                 conn.close()
-        log.info("event=bazibo-admin-mint code_id=%s replayed=0", code_id.hex())
-        return _issued(code, code_id.hex(), replayed=False)
+        if code_id:
+            log.info("event=bazibo-admin-mint code_id=%s replayed=0", code_id)
+        return reply
+
+    def _mint_locked(conn, bz, ref: str | None) -> tuple[JSONResponse, str | None]:
+        """Returns the reply and, only when a new row was written, its code id."""
+        moment = clock()
+        at = store.utcnow_iso(lambda: moment)
+        if ref is not None:
+            row = store.find_bazibo_issuance(conn, REF_PREFIX + ref)
+            if row is not None:
+                if not _CODE_ID.fullmatch(row["code_id"] or ""):
+                    log.error("event=bazibo-admin-mint error=ref-row-without-code-id")
+                    return _reply(409, {"error": "ref-unusable"}), None
+                code = bazibo.mint(
+                    bz.signing_seed, day=bazibo.day_from_iso(row["created_at"]),
+                    code_id=bytes.fromhex(row["code_id"]),
+                )
+                log.info("event=bazibo-admin-mint code_id=%s replayed=1", row["code_id"])
+                return _issued(code, row["code_id"], replayed=True), None
+        hour = store.count_admin_bazibo_issuances_since(
+            conn, TXN_PREFIX, store.utcnow_iso(lambda: moment - timedelta(hours=1))
+        )
+        day = store.count_admin_bazibo_issuances_since(
+            conn, TXN_PREFIX, store.utcnow_iso(lambda: moment - timedelta(days=1))
+        )
+        if hour >= per_hour or day >= per_day:
+            log.warning("event=bazibo-admin-mint-capped hour=%d day=%d", hour, day)
+            return _reply(429, {"error": "cap"}), None
+        raw_id = bazibo.new_code_id()
+        code = bazibo.mint(bz.signing_seed, day=bazibo.day_number(moment), code_id=raw_id)
+        if bazibo.verify(bz.public_key, code) is None:  # never hand out a code Bazibo refuses
+            log.error("event=bazibo-admin-mint error=self-verify-failed")
+            return _reply(500, {"error": "internal"}), None
+        code_id = raw_id.hex()
+        store.insert_bazibo_issuance(
+            conn, txn_id=(REF_PREFIX + ref) if ref else (TXN_PREFIX + code_id), code_id=code_id,
+            state=store.SUPPORTER_DELIVERED, attempts=1, created_at=at, updated_at=at,
+        )
+        store.record_audit(
+            conn, at=at, credential=None, event="bazibo-admin-mint",
+            detail=f"code_id={code_id}" + (f" ref={ref}" if ref else ""),
+        )
+        return _issued(code, code_id, replayed=False), code_id
 
     def _issued(code: str, code_id: str, *, replayed: bool) -> JSONResponse:
         return _reply(200, {
@@ -257,10 +280,8 @@ def create_admin_app(
         if isinstance(data, JSONResponse):
             return data
         code_id = data.get("code_id")
-        if set(data) - {"code_id"} or not isinstance(code_id, str) or not _CODE_ID.match(code_id):
+        if set(data) - {"code_id"} or not isinstance(code_id, str) or not _CODE_ID.fullmatch(code_id):
             return _reply(400, {"error": "invalid"})
-        from starlette.concurrency import run_in_threadpool
-
         return await run_in_threadpool(_revoke, code_id)
 
     def _revoke(code_id: str) -> JSONResponse:
@@ -268,11 +289,20 @@ def create_admin_app(
         with write_lock:
             conn = store.connect(settings.db)
             try:
-                if not store.revoke_bazibo_code(conn, code_id, reason="manual", at=at):
-                    return _reply(409, {"error": "already-revoked"})
-                store.record_audit(
-                    conn, at=at, credential=None, event="bazibo-revoke", detail=f"code_id={code_id}"
-                )
+                conn.execute("BEGIN IMMEDIATE")  # revocation and audit row together
+                try:
+                    if not store.revoke_bazibo_code(conn, code_id, reason="manual", at=at):
+                        conn.execute("ROLLBACK")
+                        return _reply(409, {"error": "already-revoked"})
+                    store.record_audit(
+                        conn, at=at, credential=None, event="bazibo-revoke",
+                        detail=f"code_id={code_id}",
+                    )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
             finally:
                 conn.close()
         log.info("event=bazibo-admin-revoke code_id=%s", code_id)
@@ -289,6 +319,12 @@ def main(
 ) -> int:
     env = env if env is not None else os.environ
     try:
+        host = env.get("NETNL_ADMIN_HOST", "").strip() or "127.0.0.1"
+        port = _int_env(env, "NETNL_ADMIN_PORT", 8001)
+        if port > 65535:
+            raise SettingsError("NETNL_ADMIN_PORT must be at most 65535")
+        # The facade's own loader, on purpose: the same refusal of a half
+        # configuration, and the public-key cross-check of the signing key.
         settings = load(env)
         app = create_admin_app(settings, env)
     except SettingsError as exc:
@@ -304,8 +340,6 @@ def main(
     from netnl.server import log_config
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    host = env.get("NETNL_ADMIN_HOST", "127.0.0.1")
-    port = int(env.get("NETNL_ADMIN_PORT", "8001"))
     uvicorn.run(app, host=host, port=port, log_config=log_config())
     return 0
 

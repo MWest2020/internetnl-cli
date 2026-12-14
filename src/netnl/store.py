@@ -692,8 +692,12 @@ def bazibo_session_rows(conn: sqlite3.Connection, txn_id: str) -> list[sqlite3.R
 
 
 def count_bazibo_issuances_since(conn: sqlite3.Connection, cutoff_iso: str) -> int:
+    """The buyers' hourly cap (`NETNL_SUPPORTER_MAX_PER_HOUR`). Codes minted
+    through `netnl-admin-serve` (`admin-*`) have their own caps and never
+    count here, so operator mints cannot block a paying buyer."""
     row = conn.execute(
-        "SELECT COUNT(*) AS n FROM bazibo_issuance WHERE created_at >= ?",
+        "SELECT COUNT(*) AS n FROM bazibo_issuance WHERE created_at >= ? "
+        "AND txn_id NOT GLOB 'admin-*'",
         (cutoff_iso,),
     ).fetchone()
     return int(row["n"])

@@ -536,9 +536,11 @@ curl -sS -X POST https://netnl-admin.<tailnet>.ts.net/bazibo/admin/revoke \
   mistake never takes anything else down. Rotate: new token
   (`openssl rand -hex 32`), its hash in the manifest, a rollout.
 - **What a mint writes.** The same `bazibo_issuance` row as `netnl-admin
-  bazibo mint` (state `delivered`), with `txn_id` `admin-<ref>` or
+  bazibo mint` (state `delivered`), with `txn_id` `admin-ref-<ref>` or
   `admin-<code_id>`, and an audit row `bazibo-admin-mint`. Logs carry the
-  code id only, never the code or the token.
+  code id only, never the code or the token. Admin rows never count toward
+  the buyers' hourly cap (`NETNL_SUPPORTER_MAX_PER_HOUR`), so operator mints
+  cannot block a paying buyer.
 - **`ref`** (optional, `[a-z0-9][a-z0-9._-]{0,63}`, no names or addresses):
   the same `ref` always answers the same code (`"replayed": true`), so a
   script that lost the response retries without minting a second code.
@@ -548,8 +550,11 @@ curl -sS -X POST https://netnl-admin.<tailnet>.ts.net/bazibo/admin/revoke \
   `NETNL_BAZIBO_ADMIN_AUTH_FAILURES_PER_MINUTE` (10) failed tokens a minute,
   then 429 `rate` for everyone until the minute is over.
 - **Listener.** `NETNL_ADMIN_HOST` (default `127.0.0.1`) and
-  `NETNL_ADMIN_PORT` (default `8001`). Needs the same `NETNL_DB` and
-  `NETNL_BAZIBO_SIGNING_KEY` as the facade; it sends no mail.
+  `NETNL_ADMIN_PORT` (default `8001`). It loads the facade's full settings
+  with the facade's own loader (same refusal of a half configuration, same
+  public-key check of the signing key), so give it the facade's environment
+  (ConfigMap and Secrets); it uses only the database and the signing key,
+  and sends no mail.
 - **Kill switch.** Remove the hash (routes off) or scale the pod to 0.
 
 **Deletion request by mail.** Bazibo's Play Data safety answer says a
