@@ -422,3 +422,42 @@ def test_a_preview_link_base_points_mail_and_claim_at_the_preview(shop_env, fake
     assert f"{base}{code}" in recording_sender.sent[0].body
     for bad in ("http://x.example/#unlock=", "https://x.example/", "https://x.example/#unlock=<x>"):
         assert load(dict(shop_env, NETNL_NINES_LINK_BASE=bad)).nines is None
+
+
+def test_a_wrong_setting_logs_the_variable_never_its_value(nines_env, caplog):
+    with caplog.at_level(logging.ERROR, logger="netnl.nines"):
+        assert load(dict(nines_env, NETNL_NINES_MAIL_FROM="Nines <someone@example.org>")).nines is None
+        assert load(dict(nines_env, NETNL_NINES_STRIPE_PAYMENT_LINK_ID="rk_live_pasted_secret",
+                         NETNL_NINES_STRIPE_WEBHOOK_SECRET=WHSEC)).nines is None
+    assert "var=NETNL_NINES_MAIL_FROM" in caplog.text and "var=NETNL_NINES_STRIPE_PAYMENT_LINK_ID" in caplog.text
+    assert "someone@example.org" not in caplog.text and "rk_live_pasted_secret" not in caplog.text
+
+
+def test_nines_claims_never_use_up_bazibos_global_window():
+    import time
+    now = time.monotonic()
+    for _ in range(bazibo_claim.GLOBAL_LOOKUPS_PER_MINUTE):
+        assert bazibo_claim._allow_global(bazibo_claim.GLOBAL_LOOKUPS_PER_MINUTE, now, "nines")
+    assert not bazibo_claim._allow_global(bazibo_claim.GLOBAL_LOOKUPS_PER_MINUTE, now, "nines")
+    assert bazibo_claim._allow_global(bazibo_claim.GLOBAL_LOOKUPS_PER_MINUTE, now)
+
+
+def test_stripe_setup_for_nines_defaults_to_its_own_endpoint():
+    from netnl import stripe_setup
+
+    calls = []
+
+    def req(method, path, params):
+        calls.append((method, path, params))
+        if method == "GET":
+            return {"data": [], "has_more": False}
+        return {"id": {"/v1/products": "prod_1", "/v1/prices": "price_1", "/v1/payment_links": "plink_1N",
+                       "/v1/webhook_endpoints": "we_1"}[path], "livemode": False, "url": "https://buy.stripe.com/test_x",
+                "secret": "whsec_x"}
+
+    stripe_setup.ensure(req, which="nines")
+    hook = next(p for m, path, p in calls if m == "POST" and path == "/v1/webhook_endpoints")
+    assert ("url", "https://api.westerweel.work/webhooks/stripe/nines") in hook
+    link = next(p for m, path, p in calls if m == "POST" and path == "/v1/payment_links")
+    assert ("after_completion[redirect][url]", "https://api.westerweel.work/nines/claim?session_id={CHECKOUT_SESSION_ID}") in link
+    assert ("metadata[nines]", "web-unlock") in link

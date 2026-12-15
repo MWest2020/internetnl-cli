@@ -171,7 +171,8 @@ _WINDOW_SECONDS = 60.0
 
 _rate_lock = threading.Lock()
 _rate: "OrderedDict[str, deque[float]]" = OrderedDict()
-_global: "deque[float]" = deque()
+# One global window per product, so Nines' claims can never use up Bazibo's.
+_global: "dict[str, deque[float]]" = {}
 
 
 def reset_state() -> None:
@@ -203,9 +204,9 @@ def _allow(key: str, per_minute: int, now: float) -> bool:
         return _take(bucket, per_minute, now)
 
 
-def _allow_global(per_minute: int, now: float) -> bool:
+def _allow_global(per_minute: int, now: float, product: str = "bazibo") -> bool:
     with _rate_lock:
-        return _take(_global, per_minute, now)
+        return _take(_global.setdefault(product, deque()), per_minute, now)
 
 
 # --- the code for a session ----------------------------------------------
@@ -528,7 +529,7 @@ def register_routes(app: FastAPI, settings: Settings, bz: BaziboSettings | None 
             seen = await run_in_threadpool(_known_blocking, settings, session_id, product)
         except sqlite3.Error:
             seen = False
-        if not seen and not _allow_global(GLOBAL_LOOKUPS_PER_MINUTE, time.monotonic()):
+        if not seen and not _allow_global(GLOBAL_LOOKUPS_PER_MINUTE, time.monotonic(), product):
             _logger.warning("event=%s-claim outcome=global-rate txn_id=%s", product, ref)
             return _reply(429, render_message("rate", bz), {"Retry-After": "60"})
 

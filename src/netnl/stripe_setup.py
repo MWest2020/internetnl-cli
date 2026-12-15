@@ -145,10 +145,12 @@ def set_claim_redirect(request: Requester, link_id: str, url: str = CLAIM_URL,
     return True
 
 
-def ensure(request: Requester, *, endpoint: str = ENDPOINT, new_secret: bool = False,
+def ensure(request: Requester, *, endpoint: str | None = None, new_secret: bool = False,
            which: str = "bazibo") -> dict:
-    """Find or create the four objects. Returns what to print."""
+    """Find or create the four objects. Returns what to print. `endpoint`
+    defaults to the product's own webhook URL."""
     spec = PRODUCTS[which]
+    endpoint = endpoint or spec["endpoint"]
     key, value = spec["tag"]
     tag = [(f"metadata[{key}]", value)]
     tagged = lambda obj: _tagged(obj, spec["tag"])  # noqa: E731

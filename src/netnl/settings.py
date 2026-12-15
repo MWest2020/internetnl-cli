@@ -958,16 +958,21 @@ _NINES_NUMERIC_DEFAULTS = {
 
 def _load_nines_isolated(env: Mapping[str, str], *, supporter: SupporterSettings | None) -> BaziboSettings | None:
     """`_load_nines`, but a wrong Nines setting turns Nines off (logged
-    once at startup, `event=nines-config-error`, the message never carries
-    a value) instead of refusing to start: the facade it shares with
-    Bazibo's live payments must not go down over it. Nines' routes then do
-    not exist; the game keeps a code it cannot count (offline first)."""
+    once at startup, `event=nines-config-error var=<the variable's name>`,
+    never the message, which may quote a value) instead of refusing to
+    start: the facade it shares with Bazibo's live payments must not go
+    down over it. Nines' routes then do not exist; the game keeps a code it
+    cannot count (offline first). `netnl-admin-serve` and a test that calls
+    `_load_nines` directly see the full message."""
     try:
         return _load_nines(env, supporter=supporter)
     except SettingsError as exc:
         import logging
 
-        logging.getLogger("netnl.nines").error("event=nines-config-error reason=%s", exc)
+        names = re.findall(r"NETNL_[A-Z_]+", str(exc))
+        logging.getLogger("netnl.nines").error(
+            "event=nines-config-error var=%s", names[0] if names else "unknown"
+        )
         return None
 
 
