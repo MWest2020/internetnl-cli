@@ -51,6 +51,7 @@ def _persist(
     now: datetime,
     sanitized_txn: str,
     manual: bool = False,
+    product: str = "bazibo",
 ) -> tuple[str, str, int] | str:
     """Returns `"duplicate"`, `"ignored"` or `"parked"` (all 200), or
     `(code_id_hex, created_at, attempts)` for the caller to mint and mail.
@@ -67,7 +68,7 @@ def _persist(
 
     conn.execute("BEGIN IMMEDIATE")
     try:
-        existing = store.find_bazibo_issuance(conn, txn_id)
+        existing = store.find_bazibo_issuance(conn, txn_id, product)
         if existing is not None:
             if existing["state"] == store.SUPPORTER_DELIVERED:
                 conn.execute("COMMIT")
@@ -92,22 +93,22 @@ def _persist(
                     )
 
         cutoff = store.utcnow_iso(lambda: now - timedelta(hours=1))
-        if existing is None and store.count_bazibo_issuances_since(conn, cutoff) >= cfg.max_per_hour:
+        if existing is None and store.count_bazibo_issuances_since(conn, cutoff, product) >= cfg.max_per_hour:
             raise _delivery_failed("the hourly issuance limit has been reached")
 
         if decision == bmc.Decision.UNDELIVERABLE_NO_EMAIL:
             if existing is None:
                 store.insert_bazibo_issuance(
                     conn, txn_id=txn_id, code_id="", state=store.SUPPORTER_UNDELIVERABLE,
-                    attempts=0, created_at=now_iso, updated_at=now_iso,
+                    attempts=0, created_at=now_iso, updated_at=now_iso, product=product,
                 )
             else:
                 store.update_bazibo_issuance(
                     conn, txn_id, state=store.SUPPORTER_UNDELIVERABLE,
-                    attempts=existing["attempts"], updated_at=now_iso,
+                    attempts=existing["attempts"], updated_at=now_iso, product=product,
                 )
             store.record_audit(
-                conn, at=now_iso, credential=None, event="bazibo-undeliverable",
+                conn, at=now_iso, credential=None, event=f"{product}-undeliverable",
                 detail=f"txn={sanitized_txn}",
             )
             conn.execute("COMMIT")
@@ -119,7 +120,7 @@ def _persist(
             attempts = 1
             store.insert_bazibo_issuance(
                 conn, txn_id=txn_id, code_id=code_id, state=store.SUPPORTER_PENDING,
-                attempts=attempts, created_at=created_at, updated_at=now_iso,
+                attempts=attempts, created_at=created_at, updated_at=now_iso, product=product,
             )
         else:
             code_id = existing["code_id"] or bazibo.new_code_id().hex()
@@ -128,13 +129,13 @@ def _persist(
             if not existing["code_id"]:
                 # Only an undeliverable row has no code id; a manual takeover
                 # draws one now, once, like a first attempt.
-                store.set_bazibo_issuance_code_id(conn, txn_id, code_id)
+                store.set_bazibo_issuance_code_id(conn, txn_id, code_id, product)
             store.update_bazibo_issuance(
                 conn, txn_id, state=store.SUPPORTER_PENDING, attempts=attempts,
-                updated_at=now_iso,
+                updated_at=now_iso, product=product,
             )
         store.record_audit(
-            conn, at=now_iso, credential=None, event="bazibo-issue",
+            conn, at=now_iso, credential=None, event=f"{product}-issue",
             detail=f"txn={sanitized_txn} code_id={code_id}",
         )
         conn.execute("COMMIT")
@@ -146,7 +147,7 @@ def _persist(
 
 def _record_outcome(
     conn: sqlite3.Connection, *, txn_id: str, sanitized_txn: str, code_id: str,
-    attempts: int, now: datetime, delivered: bool,
+    attempts: int, now: datetime, delivered: bool, product: str = "bazibo",
 ) -> None:
     """Conditional on `attempts` still being this attempt's own number, so a
     stale attempt never overwrites a newer takeover's state. Losing that
@@ -155,14 +156,14 @@ def _record_outcome(
     state = store.SUPPORTER_DELIVERED if delivered else store.SUPPORTER_FAILED
     updated = store.update_bazibo_issuance(
         conn, txn_id, state=state, attempts=attempts, updated_at=at,
-        expected_attempts=attempts,
+        expected_attempts=attempts, product=product,
     )
     if not updated:
-        _logger.info("event=bazibo-outcome-superseded txn_id=%s", sanitized_txn)
+        _logger.info("event=%s-outcome-superseded txn_id=%s", product, sanitized_txn)
         return
     store.record_audit(
         conn, at=at, credential=None,
-        event="bazibo-deliver" if delivered else "bazibo-deliver-failed",
+        event=f"{product}-deliver" if delivered else f"{product}-deliver-failed",
         detail=f"txn={sanitized_txn} code_id={code_id}",
     )
 
@@ -170,11 +171,15 @@ def _record_outcome(
 def _process(
     settings: Settings, delivery: bmc.Delivery, decision: bmc.Decision,
     now: datetime, sender, sanitized_txn: str, manual: bool = False,
-    source: str = "bmc",
+    source: str = "bmc", bz: BaziboSettings | None = None,
 ) -> tuple[str, str]:
+    """`bz`: the product's settings (`settings.nines` for a Nines purchase);
+    Bazibo's when not given."""
     cfg = settings.supporter
-    bz = settings.bazibo
+    bz = bz if bz is not None else settings.bazibo
     assert cfg is not None and bz is not None
+    product = bz.product
+    fmt = bazibo.FORMATS[product]
     # `admin-` belongs to `netnl-admin-serve`: such a row would escape the
     # buyers' hourly cap and eat the operator's caps. No real BMC, Stripe or
     # poller id has it; refuse before anything is written.
@@ -187,17 +192,19 @@ def _process(
         # Its own autocommit write, before anything that can fail: the watch
         # (`netnl-admin bazibo watch`) then sees this transaction even if no
         # issuance row is ever written (hourly cap, a crash, a locked DB).
-        store.watch_bazibo(conn, delivery.transaction_id, store.utcnow_iso(lambda: now))
-        outcome = _persist(conn, cfg, delivery, decision, now, sanitized_txn, manual)
+        store.watch_bazibo(conn, delivery.transaction_id, store.utcnow_iso(lambda: now), product)
+        outcome = _persist(conn, cfg, delivery, decision, now, sanitized_txn, manual, product)
         if isinstance(outcome, str):
             return outcome, ""
         code_id, created_at, attempts = outcome
 
         code = bazibo.mint(
-            bz.signing_seed, day=bazibo.day_from_iso(created_at), code_id=bytes.fromhex(code_id)
+            bz.signing_seed, day=bazibo.day_from_iso(created_at), code_id=bytes.fromhex(code_id),
+            fmt=fmt,
         )
-        link, link_pages = bazibo.links(code)
-        code_mail = mail.build_bazibo_mail(
+        link, link_pages = bazibo.links(code, fmt)
+        build = mail.build_nines_mail if product == "nines" else mail.build_bazibo_mail
+        code_mail = build(
             to=delivery.email, code=code, link=link, link_pages=link_pages,
             device_limit=bz.device_limit,
         )
@@ -209,23 +216,23 @@ def _process(
             # than left as a `pending` row until its lease runs out.
             _record_outcome(
                 conn, txn_id=delivery.transaction_id, sanitized_txn=sanitized_txn,
-                code_id=code_id, attempts=attempts, now=now, delivered=False,
+                code_id=code_id, attempts=attempts, now=now, delivered=False, product=product,
             )
             raise _delivery_failed("could not deliver the unlock code mail")
 
         _record_outcome(
             conn, txn_id=delivery.transaction_id, sanitized_txn=sanitized_txn,
-            code_id=code_id, attempts=attempts, now=now, delivered=True,
+            code_id=code_id, attempts=attempts, now=now, delivered=True, product=product,
         )
 
         if cfg.notify:
             try:
                 sender(mail.build_bazibo_notify_mail(
                     to=cfg.notify, code_id=code_id, txn_id=sanitized_txn,
-                    source=source,
+                    source=source, product=product,
                 ))
             except Exception:
-                _logger.warning("event=bazibo-notify-failed txn_id=%s", sanitized_txn)
+                _logger.warning("event=%s-notify-failed txn_id=%s", product, sanitized_txn)
         return "issued", code_id
     finally:
         conn.close()

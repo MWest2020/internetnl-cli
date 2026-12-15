@@ -182,6 +182,11 @@ class Settings:
     demo: DemoSettings | None
     supporter: SupporterSettings | None
     bazibo: "BaziboSettings | None" = None
+    # Nines web unlock codes (MWest2020/nines #50, #82): the same shape as
+    # Bazibo's, `product="nines"`. `None` while `NETNL_NINES_SIGNING_KEY` is
+    # unset, or when its settings are wrong (`_load_nines`: logged, never a
+    # crash of the Bazibo facade it shares a pod with).
+    nines: "BaziboSettings | None" = None
 
 
 def _resolve_numeric(env: Mapping[str, str], var: str, default: int) -> int:
@@ -265,6 +270,7 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         demo=_load_demo(env, allow_http=allow_http),
         supporter=(supporter := _load_supporter(env)),
         bazibo=_load_bazibo(env, supporter=supporter),
+        nines=_load_nines_isolated(env, supporter=supporter),
         **kwargs,
     )
 
@@ -575,11 +581,17 @@ class BaziboSettings:
     alert_after_minutes: int = 15
     # Sender identity of the buyer's code mail (add-bazibo-mail-identity).
     mail: BaziboMail = field(default_factory=BaziboMail)
+    # Which product these settings are for: "bazibo", or "nines" (the same
+    # dataclass, loaded by `_load_nines` from `NETNL_NINES_*`). It picks the
+    # code format (`netnl.bazibo.FORMATS`), the tables (`store._tbl`), the
+    # routes and the texts.
+    product: str = "bazibo"
 
 
-def _decode_seed(raw: str) -> bytes:
-    """`NETNL_BAZIBO_SIGNING_KEY`: base64 (standard or url-safe, padding
-    optional) of exactly 32 raw bytes. The error never echoes the value.
+def _decode_seed(raw: str, var: str = "NETNL_BAZIBO_SIGNING_KEY") -> bytes:
+    """`NETNL_BAZIBO_SIGNING_KEY` (or `var`): base64 (standard or url-safe,
+    padding optional) of exactly 32 raw bytes. The error never echoes the
+    value.
     """
     value = raw.strip()
     padded = value + "=" * (-len(value) % 4)
@@ -591,7 +603,7 @@ def _decode_seed(raw: str) -> bytes:
         if len(seed) == 32:
             return seed
     raise SettingsError(
-        "NETNL_BAZIBO_SIGNING_KEY must be the base64 encoding of a raw 32-byte "
+        f"{var} must be the base64 encoding of a raw 32-byte "
         "Ed25519 seed (value not shown)"
     )
 
@@ -683,42 +695,42 @@ def _load_bazibo_mail(env: Mapping[str, str]) -> BaziboMail:
 
 
 def _load_stripe_claim(
-    env: Mapping[str, str], *, wants_stripe: bool, allow_test: bool
+    env: Mapping[str, str], *, wants_stripe: bool, allow_test: bool, prefix: str = "NETNL_STRIPE"
 ) -> tuple[str | None, str | None]:
     """`NETNL_STRIPE_API_KEY` and `NETNL_STRIPE_PRICE_ID` for the claim page
     (`GET /bazibo/claim`). Both optional; neither without the Stripe
     webhook. A test key without `NETNL_STRIPE_ALLOW_TEST_MODE=1` could only
     ever see test sessions that are then refused, so it is refused here.
     No error echoes the key."""
-    key = (env.get("NETNL_STRIPE_API_KEY") or "").strip() or None
-    price = (env.get("NETNL_STRIPE_PRICE_ID") or "").strip() or None
+    key = (env.get(f"{prefix}_API_KEY") or "").strip() or None
+    price = (env.get(f"{prefix}_PRICE_ID") or "").strip() or None
     if (key is not None or price is not None) and not wants_stripe:
         raise SettingsError(
-            "NETNL_STRIPE_API_KEY/NETNL_STRIPE_PRICE_ID need the Stripe webhook "
-            "(NETNL_STRIPE_WEBHOOK_SECRET and NETNL_STRIPE_PAYMENT_LINK_ID)"
+            f"{prefix}_API_KEY/{prefix}_PRICE_ID need the Stripe webhook "
+            f"({prefix}_WEBHOOK_SECRET and {prefix}_PAYMENT_LINK_ID)"
         )
     if key is not None:
         if not key.startswith(("rk_live_", "rk_test_", "sk_live_", "sk_test_")) or not (
             key.isascii() and key.isprintable()
         ) or any(ch.isspace() for ch in key) or len(key) > 255:
             raise SettingsError(
-                "NETNL_STRIPE_API_KEY must be a Stripe secret or restricted key "
+                f"{prefix}_API_KEY must be a Stripe secret or restricted key "
                 "(rk_live_..., value not shown)"
             )
         if key.startswith("sk_live_"):
             raise SettingsError(
-                "NETNL_STRIPE_API_KEY must be a restricted key (rk_live_..., Checkout Sessions "
+                f"{prefix}_API_KEY must be a restricted key (rk_live_..., Checkout Sessions "
                 "read), not the account's full secret key (value not shown)"
             )
         if "_test_" in key[:8] and not allow_test:
             raise SettingsError(
-                "NETNL_STRIPE_API_KEY is a test key but NETNL_STRIPE_ALLOW_TEST_MODE is not 1 "
+                f"{prefix}_API_KEY is a test key but {prefix}_ALLOW_TEST_MODE is not 1 "
                 "(value not shown)"
             )
     if price is not None and not (
         price.startswith("price_") and price[6:].isalnum() and price.isascii() and len(price) <= 64
     ):
-        raise SettingsError(f"NETNL_STRIPE_PRICE_ID must be a Price id (price_...): got {price!r}")
+        raise SettingsError(f"{prefix}_PRICE_ID must be a Price id (price_...): got {price!r}")
     return key, price
 
 
@@ -914,5 +926,157 @@ def _load_bazibo(env: Mapping[str, str], *, supporter: SupporterSettings | None)
         alert_to=alert_to,
         alert_after_minutes=alert_after,
         mail=bazibo_mail,
+        **numeric,
+    )
+
+
+# --- Nines unlock codes (MWest2020/nines #50 and #82; Mark, 15 Dec 2026) -----
+#
+# The same issuer as Bazibo's, its own key, salt, limits, origins, Stripe
+# Payment Link and mail identity, all under `NETNL_NINES_*`. Loaded into a
+# `BaziboSettings` with `product="nines"`, so activation, claim, webhook and
+# issuance run the same tested code. The Nines apps never count a code (the
+# Android app has no internet permission, the iOS app never takes a code), so
+# the origins are the website's only.
+
+_NINES_DEFAULT_ORIGINS = ("https://worldofnines.com", "https://mwest2020.github.io")
+
+# var -> (attribute, default). 5 devices, not Bazibo's 10: Nines is for one
+# player (a PC, a laptop, a phone, a tablet), Bazibo for a family.
+_NINES_NUMERIC_DEFAULTS = {
+    "NETNL_NINES_DEVICE_LIMIT": ("device_limit", 5),
+    "NETNL_NINES_AUTO_REVOKE_AT": ("auto_revoke_at", 50),
+    "NETNL_NINES_ACTIVATE_PER_MINUTE": ("activate_per_minute", 10),
+    "NETNL_NINES_CLAIM_PER_MINUTE": ("claim_per_minute", 10),
+}
+
+
+def _load_nines_isolated(env: Mapping[str, str], *, supporter: SupporterSettings | None) -> BaziboSettings | None:
+    """`_load_nines`, but a wrong Nines setting turns Nines off (logged
+    once at startup, `event=nines-config-error`, the message never carries
+    a value) instead of refusing to start: the facade it shares with
+    Bazibo's live payments must not go down over it. Nines' routes then do
+    not exist; the game keeps a code it cannot count (offline first)."""
+    try:
+        return _load_nines(env, supporter=supporter)
+    except SettingsError as exc:
+        import logging
+
+        logging.getLogger("netnl.nines").error("event=nines-config-error reason=%s", exc)
+        return None
+
+
+def _load_nines(env: Mapping[str, str], *, supporter: SupporterSettings | None) -> BaziboSettings | None:
+    """Fail-fast (in `_load_nines_isolated`) on every half-configured state,
+    like `_load_bazibo`. Without `NETNL_NINES_SIGNING_KEY` there is no Nines
+    at all (`None`). With the key and `NETNL_NINES_DEVICE_SALT`, activation
+    is on; the Stripe Payment Link (`NETNL_NINES_STRIPE_*`) is optional and
+    needs the bridge's mail settings."""
+    from netnl import bazibo  # local: keeps `cryptography` off the CLI import path
+
+    raw_key = env.get("NETNL_NINES_SIGNING_KEY") or None
+    stripe_secret = (env.get("NETNL_NINES_STRIPE_WEBHOOK_SECRET") or "").strip() or None
+    stripe_link = (env.get("NETNL_NINES_STRIPE_PAYMENT_LINK_ID") or "").strip() or None
+    if raw_key is None:
+        if stripe_secret is not None:
+            raise SettingsError(
+                "NETNL_NINES_STRIPE_WEBHOOK_SECRET is set but NETNL_NINES_SIGNING_KEY is missing"
+            )
+        return None
+    if (stripe_secret is None) != (stripe_link is None):
+        missing = "NETNL_NINES_STRIPE_PAYMENT_LINK_ID" if stripe_link is None else "NETNL_NINES_STRIPE_WEBHOOK_SECRET"
+        raise SettingsError(f"the Nines Stripe bridge is half configured: missing {missing}")
+    wants_stripe = stripe_secret is not None
+    if wants_stripe:
+        if not stripe_secret.startswith("whsec_") or not stripe_secret.isprintable() or any(
+            ch.isspace() for ch in stripe_secret
+        ):
+            raise SettingsError(
+                "NETNL_NINES_STRIPE_WEBHOOK_SECRET must be a Stripe endpoint secret (whsec_..., value not shown)"
+            )
+        if not (stripe_link.startswith("plink_") and stripe_link[6:].isalnum() and len(stripe_link) <= 64):
+            raise SettingsError(
+                f"NETNL_NINES_STRIPE_PAYMENT_LINK_ID must be a Payment Link id (plink_...): got {stripe_link!r}"
+            )
+        if supporter is None:
+            raise SettingsError(
+                "NETNL_NINES_STRIPE_WEBHOOK_SECRET requires the mail settings of the BMC bridge: "
+                "missing required environment variable: NETNL_BMC_WEBHOOK_SECRET"
+            )
+    raw_test = env.get("NETNL_NINES_STRIPE_ALLOW_TEST_MODE", "0")
+    if raw_test not in ("0", "1"):
+        raise SettingsError(f"NETNL_NINES_STRIPE_ALLOW_TEST_MODE must be '0' or '1': got {raw_test!r}")
+    stripe_api_key, stripe_price = _load_stripe_claim(
+        env, wants_stripe=wants_stripe, allow_test=raw_test == "1", prefix="NETNL_NINES_STRIPE"
+    )
+
+    seed = _decode_seed(raw_key, "NETNL_NINES_SIGNING_KEY")
+    public_key = bazibo.public_key_from_seed(seed)
+    expected_pub = (env.get("NETNL_NINES_PUBLIC_KEY") or "").strip()
+    if expected_pub and bazibo.b64url_encode(public_key) != expected_pub.rstrip("="):
+        raise SettingsError(
+            "NETNL_NINES_SIGNING_KEY does not match NETNL_NINES_PUBLIC_KEY (wrong key in the secret?)"
+        )
+
+    raw_salt = env.get("NETNL_NINES_DEVICE_SALT") or None
+    if raw_salt is None:
+        raise SettingsError("missing required environment variable: NETNL_NINES_DEVICE_SALT")
+    if len(raw_salt) < _MIN_DEVICE_SALT_LEN:
+        raise SettingsError(
+            f"NETNL_NINES_DEVICE_SALT must be at least {_MIN_DEVICE_SALT_LEN} characters "
+            f"(got {len(raw_salt)}); generate one with: openssl rand -hex 32"
+        )
+
+    numeric: dict = {}
+    for var, (attr, default) in _NINES_NUMERIC_DEFAULTS.items():
+        numeric[attr] = _resolve_numeric(env, var, default)
+    if numeric["device_limit"] < 1:
+        raise SettingsError("NETNL_NINES_DEVICE_LIMIT must be at least 1")
+    if numeric["auto_revoke_at"] <= numeric["device_limit"]:
+        raise SettingsError("NETNL_NINES_AUTO_REVOKE_AT must be greater than NETNL_NINES_DEVICE_LIMIT")
+    if numeric["activate_per_minute"] < 1:
+        raise SettingsError("NETNL_NINES_ACTIVATE_PER_MINUTE must be at least 1")
+    if numeric["claim_per_minute"] < 1:
+        raise SettingsError("NETNL_NINES_CLAIM_PER_MINUTE must be at least 1")
+
+    raw_origins = env.get("NETNL_NINES_ALLOWED_ORIGINS")
+    if raw_origins is None:
+        origins = _NINES_DEFAULT_ORIGINS
+    else:
+        origins = tuple(o.strip() for o in raw_origins.split(",") if o.strip())
+        if not origins:
+            raise SettingsError("NETNL_NINES_ALLOWED_ORIGINS must name at least one origin")
+        for origin in origins:
+            if not _ORIGIN_RE.fullmatch(origin):
+                raise SettingsError(
+                    f"NETNL_NINES_ALLOWED_ORIGINS entries must be bare https://host[:port] origins: got {origin!r}"
+                )
+
+    from netnl import bmc  # local, like `bazibo` above
+
+    from_addr = (env.get("NETNL_NINES_MAIL_FROM") or "").strip() or None
+    if from_addr is not None and not bmc.valid_recipient(from_addr):
+        raise SettingsError(f"NETNL_NINES_MAIL_FROM must be one plain address: got {from_addr!r}")
+    reply_to = (env.get("NETNL_NINES_MAIL_REPLY_TO") or "").strip() or None
+    if reply_to is not None and not bmc.valid_recipient(reply_to):
+        raise SettingsError(f"NETNL_NINES_MAIL_REPLY_TO must be one plain address: got {reply_to!r}")
+
+    return BaziboSettings(
+        signing_seed=seed,
+        public_key=public_key,
+        enabled=True,
+        extra_id=None,
+        extra_title=None,
+        min_amount=Decimal("0"),
+        device_salt=raw_salt.encode("utf-8"),
+        allowed_origins=origins,
+        client_ip_header=env.get("NETNL_NINES_CLIENT_IP_HEADER", "CF-Connecting-IP"),
+        stripe_webhook_secret=stripe_secret,
+        stripe_payment_link_id=stripe_link,
+        stripe_allow_test_mode=raw_test == "1",
+        stripe_api_key=stripe_api_key,
+        stripe_price_id=stripe_price,
+        mail=BaziboMail(relay=None, from_addr=from_addr, from_name="Nines", reply_to=reply_to),
+        product="nines",
         **numeric,
     )

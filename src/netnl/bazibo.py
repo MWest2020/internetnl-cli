@@ -1,4 +1,8 @@
-"""Bazibo web unlock codes, format v1 — pure functions, no I/O.
+"""Web unlock codes, format v1 — pure functions, no I/O. Bazibo's, and
+since Nines #50/#82 (Mark, 15 Dec 2026) Nines' too: the same format with its
+own prefix, domain string, key and links (`CodeFormat`, `NINES`), so a code
+of one product never opens the other. Every function defaults to Bazibo's
+format, so Bazibo's codes and links are byte for byte what they were.
 
 The format is shared with the Bazibo verifier (a separate codebase) and is
 fixed; see openspec/changes/add-bazibo-unlock/design.md, "Code format":
@@ -50,6 +54,34 @@ LINK_PRIMARY = "https://bazibo.nl/#unlock="
 LINK_PAGES = "https://mwest2020.github.io/bazibo/#unlock="
 
 
+@dataclass(frozen=True)
+class CodeFormat:
+    """One product's code: its prefix, the domain string signed before the
+    payload, and the two deep links a code is appended to. The payload and
+    signature are the same for every product (16 + 64 bytes)."""
+
+    product: str
+    prefix: str
+    domain: bytes
+    link_primary: str
+    link_pages: str
+
+    @property
+    def code_len(self) -> int:
+        return len(self.prefix) + 22 + 1 + 86
+
+
+BAZIBO = CodeFormat("bazibo", PREFIX, DOMAIN, LINK_PRIMARY, LINK_PAGES)
+# Nines (MWest2020/nines src/core/unlock.ts; ~/.config/nines-unlock/FORMAT.md):
+# "NINES1." + payload + "." + sig over b"nines-unlock-v1" || payload, 116
+# characters; the game takes it from worldofnines.com/play/#unlock=.
+NINES = CodeFormat(
+    "nines", "NINES1.", b"nines-unlock-v1",
+    "https://worldofnines.com/play/#unlock=", "https://mwest2020.github.io/nines/#unlock=",
+)
+FORMATS = {f.product: f for f in (BAZIBO, NINES)}
+
+
 def b64url_encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
@@ -87,12 +119,12 @@ def day_from_iso(iso: str) -> int:
     return day_number(datetime.fromisoformat(iso))
 
 
-def mint(seed: bytes, *, day: int, code_id: bytes) -> str:
+def mint(seed: bytes, *, day: int, code_id: bytes, fmt: CodeFormat = BAZIBO) -> str:
     if len(code_id) != CODE_ID_LEN:
         raise ValueError("code id must be 10 bytes")
     payload = struct.pack(">BBI", VERSION, PRODUCT_FULL, day) + code_id
-    sig = Ed25519PrivateKey.from_private_bytes(seed).sign(DOMAIN + payload)
-    return PREFIX + b64url_encode(payload) + "." + b64url_encode(sig)
+    sig = Ed25519PrivateKey.from_private_bytes(seed).sign(fmt.domain + payload)
+    return fmt.prefix + b64url_encode(payload) + "." + b64url_encode(sig)
 
 
 @dataclass(frozen=True)
@@ -105,14 +137,14 @@ class VerifiedCode:
         return self.code_id.hex()
 
 
-def verify(public_key: bytes, code: object) -> VerifiedCode | None:
+def verify(public_key: bytes, code: object, fmt: CodeFormat = BAZIBO) -> VerifiedCode | None:
     """Returns the verified code's id and day, or `None` for anything that
     is not a well-formed v1 code with a valid signature under `public_key`.
     Never raises on hostile input.
     """
-    if not isinstance(code, str) or len(code) != CODE_LEN or not code.startswith(PREFIX):
+    if not isinstance(code, str) or len(code) != fmt.code_len or not code.startswith(fmt.prefix):
         return None
-    body = code[len(PREFIX):]
+    body = code[len(fmt.prefix):]
     parts = body.split(".")
     if len(parts) != 2:
         return None
@@ -129,13 +161,13 @@ def verify(public_key: bytes, code: object) -> VerifiedCode | None:
     if version != VERSION or product != PRODUCT_FULL:
         return None
     try:
-        Ed25519PublicKey.from_public_bytes(public_key).verify(sig, DOMAIN + payload)
+        Ed25519PublicKey.from_public_bytes(public_key).verify(sig, fmt.domain + payload)
     except InvalidSignature:
         return None
     return VerifiedCode(code_id=payload[6:], day=day)
 
 
-def links(code: str) -> tuple[str, str]:
+def links(code: str, fmt: CodeFormat = BAZIBO) -> tuple[str, str]:
     """The two deep links for a code. A v1 code is base64url plus `.` and
-    the `BZB1` prefix only, so it needs no URL-escaping."""
-    return LINK_PRIMARY + code, LINK_PAGES + code
+    its prefix only, so it needs no URL-escaping."""
+    return fmt.link_primary + code, fmt.link_pages + code

@@ -1,5 +1,8 @@
 """`POST /bazibo/activate`: the device-count check for Bazibo unlock codes
-(openspec/changes/add-bazibo-unlock, "Activation").
+(openspec/changes/add-bazibo-unlock, "Activation"); and, with the same code,
+`POST /nines/activate` for Nines' web codes (MWest2020/nines #50, Mark 15 Dec
+2026: 5 devices, auto-revoke at 50, `NETNL_NINES_*`, its own tables). A
+revoked Nines code is answered 410, a revoked Bazibo code 403 as before.
 
 Bazibo's web build calls this once per browser with the unlock code and a
 random 128-bit device id the browser generated and keeps locally. The
@@ -45,6 +48,9 @@ from netnl.settings import BaziboSettings, Settings
 _logger = logging.getLogger("netnl.bazibo")
 
 PATH = "/bazibo/activate"
+NINES_PATH = "/nines/activate"
+# Where each product's routes live (the claim page and the CORS headers too).
+PREFIXES = {"bazibo": "/bazibo/", "nines": "/nines/"}
 
 # `{"code": <114 chars>, "device": <36 chars>}` is ~170 bytes; 1 KiB leaves
 # room for whitespace and nothing else.
@@ -169,42 +175,44 @@ def device_hash(salt: bytes, device: bytes) -> str:
 def record_activation(
     conn: sqlite3.Connection, bz: BaziboSettings, code_id: str, device: bytes, now: datetime
 ) -> str:
-    """One `BEGIN IMMEDIATE` step. Returns `"ok"`, `"limit"` or `"revoked"`."""
+    """One `BEGIN IMMEDIATE` step. Returns `"ok"`, `"limit"` or `"revoked"`.
+    The product (`bz.product`) picks the tables and the event names."""
     assert bz.device_salt is not None
+    product = bz.product
     today = now.date().isoformat()
     hashed = device_hash(bz.device_salt, device)
 
     conn.execute("BEGIN IMMEDIATE")
     try:
-        if store.bazibo_revocation(conn, code_id) is not None:
+        if store.bazibo_revocation(conn, code_id, product) is not None:
             conn.execute("COMMIT")
             return "revoked"
 
-        row = store.find_bazibo_device(conn, code_id, hashed)
+        row = store.find_bazibo_device(conn, code_id, hashed, product)
         if row is not None:
             if row["last_seen"] != today:
-                store.touch_bazibo_device(conn, row["id"], today)
-            rank = store.bazibo_device_rank(conn, code_id, row["id"])
+                store.touch_bazibo_device(conn, row["id"], today, product)
+            rank = store.bazibo_device_rank(conn, code_id, row["id"], product)
         else:
-            seen = store.count_bazibo_devices(conn, code_id)
-            store.insert_bazibo_device(conn, code_id, hashed, today)
+            seen = store.count_bazibo_devices(conn, code_id, product)
+            store.insert_bazibo_device(conn, code_id, hashed, today, product)
             # Exactly at the crossing, not `>=`: a code an operator has
             # unrevoked (`netnl-admin bazibo unrevoke`) stays unrevoked; new
             # devices beyond the limit still get 409.
             if seen + 1 == bz.auto_revoke_at:
                 store.revoke_bazibo_code(
-                    conn, code_id, reason="auto", at=store.utcnow_iso(lambda: now)
+                    conn, code_id, reason="auto", at=store.utcnow_iso(lambda: now), product=product
                 )
                 store.record_audit(
                     conn, at=store.utcnow_iso(lambda: now), credential=None,
-                    event="bazibo-auto-revoke", detail=f"code_id={code_id}",
+                    event=f"{product}-auto-revoke", detail=f"code_id={code_id}",
                 )
                 conn.execute("COMMIT")
-                _logger.warning("event=bazibo-auto-revoked code_id=%s devices=%d", code_id, seen + 1)
+                _logger.warning("event=%s-auto-revoked code_id=%s devices=%d", product, code_id, seen + 1)
                 return "revoked"
             rank = seen + 1
             if rank == bz.device_limit + 1:
-                _logger.warning("event=bazibo-device-limit code_id=%s", code_id)
+                _logger.warning("event=%s-device-limit code_id=%s", product, code_id)
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -212,11 +220,10 @@ def record_activation(
     return "ok" if rank <= bz.device_limit else "limit"
 
 
-def _activate_blocking(settings: Settings, code_id: str, device: bytes, now: datetime) -> str:
+def _activate_blocking(settings: Settings, bz: BaziboSettings, code_id: str, device: bytes, now: datetime) -> str:
     conn = store.connect(settings.db)
     try:
-        assert settings.bazibo is not None
-        return record_activation(conn, settings.bazibo, code_id, device, now)
+        return record_activation(conn, bz, code_id, device, now)
     finally:
         conn.close()
 
@@ -225,28 +232,39 @@ def _activate_blocking(settings: Settings, code_id: str, device: bytes, now: dat
 
 
 def response_headers(request: Request, settings: Settings) -> dict[str, str]:
-    """Added to every `/bazibo/*` reply (by the middleware in `api.py`, and
-    by its 500 handler). `Access-Control-Allow-Origin` echoes the request's
-    Origin only when it is exactly one of the allowed origins; never with
+    """Added to every `/bazibo/*` (and `/nines/*`) reply (by the middleware
+    in `api.py`, and by its 500 handler). `Access-Control-Allow-Origin`
+    echoes the request's Origin only when it is exactly one of that
+    product's allowed origins; never with
     `Access-Control-Allow-Credentials`."""
-    bz = settings.bazibo
-    if bz is None or not request.url.path.startswith("/bazibo/"):
-        return {}
-    headers = {"Cache-Control": "no-store", "Vary": "Origin"}
-    origin = request.headers.get("origin")
-    # Never on the claim page (`netnl.bazibo_claim`): it is a page a buyer
-    # opens, and no script on any origin may read a code off it.
-    if origin is not None and origin in bz.allowed_origins and request.url.path != "/bazibo/claim":
-        headers["Access-Control-Allow-Origin"] = origin
-    return headers
+    path = request.url.path
+    for bz in (settings.bazibo, settings.nines):
+        if bz is None or not path.startswith(PREFIXES[bz.product]):
+            continue
+        headers = {"Cache-Control": "no-store", "Vary": "Origin"}
+        origin = request.headers.get("origin")
+        # Never on the claim page (`netnl.bazibo_claim`): it is a page a buyer
+        # opens, and no script on any origin may read a code off it.
+        if origin is not None and origin in bz.allowed_origins and path != PREFIXES[bz.product] + "claim":
+            headers["Access-Control-Allow-Origin"] = origin
+        return headers
+    return {}
 
 
 def register_routes(app: FastAPI, settings: Settings) -> None:
-    bz = settings.bazibo
-    if bz is None:
-        return
+    if settings.bazibo is not None:
+        _register(app, settings, settings.bazibo, PATH, revoked_status=403)
+    if settings.nines is not None:
+        _register(app, settings, settings.nines, NINES_PATH, revoked_status=410)
 
-    @app.options(PATH)
+
+def _register(app: FastAPI, settings: Settings, bz: BaziboSettings, path: str, *, revoked_status: int) -> None:
+    fmt = bazibo.FORMATS[bz.product]
+    # Bazibo's buckets are keyed on the IP alone, as before; another
+    # product's carry its name, so the two never share a minute's budget.
+    bucket = "" if bz.product == "bazibo" else bz.product + ":"
+
+    @app.options(path)
     def activate_preflight(request: Request) -> Response:
         response = Response(status_code=204)
         if request.headers.get("origin") in bz.allowed_origins:
@@ -255,7 +273,7 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
             response.headers["Access-Control-Max-Age"] = "600"
         return response
 
-    @app.post(PATH)
+    @app.post(path)
     async def activate(request: Request) -> Response:
         origin = request.headers.get("origin")
         if origin is not None and origin not in bz.allowed_origins:
@@ -263,7 +281,7 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
         if not bz.enabled:
             return _error(503, "off")
 
-        key = _client_ip_key(request, bz.client_ip_header)
+        key = bucket + _client_ip_key(request, bz.client_ip_header)
         if not _allow(key, bz.activate_per_minute, time.monotonic()):
             return _error(429, "rate", {"Retry-After": "60"})
 
@@ -279,15 +297,15 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
 
         # Signature first: nothing below (database included) is reached
         # for a code that does not verify.
-        verified = bazibo.verify(bz.public_key, code)
+        verified = bazibo.verify(bz.public_key, code, fmt)
         if verified is None:
             return _error(400, "invalid")
 
         outcome = await run_in_threadpool(
-            _activate_blocking, settings, verified.code_id_hex, device, request.app.state.now()
+            _activate_blocking, settings, bz, verified.code_id_hex, device, request.app.state.now()
         )
         if outcome == "ok":
             return _reply(200, {"status": "ok"})
         if outcome == "limit":
             return _error(409, "limit")
-        return _error(403, "revoked")
+        return _error(revoked_status, "revoked")

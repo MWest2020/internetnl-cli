@@ -8,6 +8,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Nines web unlock codes (MWest2020/nines #50 and #82; Mark, 15 Dec 2026), on
+  the same issuer as Bazibo's, all under `NETNL_NINES_*` and off without
+  `NETNL_NINES_SIGNING_KEY`: `POST /nines/activate` (5 devices per code, auto-
+  revoke at 50, the website's origins only, 410 for a revoked code),
+  `POST /webhooks/stripe/nines` (its own endpoint secret and Payment Link,
+  test mode only with `NETNL_NINES_STRIPE_ALLOW_TEST_MODE=1`), `GET /nines/claim`,
+  the code mail from "Nines", and on `netnl-admin-serve` `POST /nines/admin/mint`,
+  `/revoke` and `/forget-devices` with their own token
+  (`NETNL_NINES_ADMIN_TOKEN_SHA256`). Own tables (`nines_issuance`,
+  `nines_device`, `nines_revoked`, `nines_watch`). A wrong Nines setting turns
+  Nines off (logged `event=nines-config-error`) and never stops the facade.
+  `netnl-stripe-setup --product nines` makes its Stripe objects. Bazibo's
+  routes, replies, mails, rows and logs are unchanged (its tests).
+
 - `netnl-admin-serve`: the operator's Bazibo mint and revoke over HTTP
   (`POST /bazibo/admin/mint`, `POST /bazibo/admin/revoke`) in a separate
   process meant for a tailnet-only pod, so a code can be minted without a
