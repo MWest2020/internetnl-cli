@@ -464,7 +464,7 @@ def render_code(code: str, bz: BaziboSettings) -> str:
     import segno
 
     nines = bz.product == "nines"
-    link, link_pages = bazibo.links(code, bazibo.FORMATS[bz.product])
+    link, link_pages = bazibo.links(code, bazibo.FORMATS[bz.product], bz.link_base)
     qr = segno.make(link, error="m", micro=False).svg_inline(scale=5, border=4, light="#fff")
     return _page((_NINES_CODE_BODY if nines else _CODE_BODY).format(
         link=html.escape(link, quote=True),

@@ -586,6 +586,10 @@ class BaziboSettings:
     # code format (`netnl.bazibo.FORMATS`), the tables (`store._tbl`), the
     # routes and the texts.
     product: str = "bazibo"
+    # Nines only (`NETNL_NINES_LINK_BASE`): where the mail's and the claim
+    # page's links point instead of the website, for a preview that checks
+    # codes against a test key (MWest2020/nines docs/how-to/preview.md).
+    link_base: str | None = None
 
 
 def _decode_seed(raw: str, var: str = "NETNL_BAZIBO_SIGNING_KEY") -> bytes:
@@ -939,6 +943,7 @@ def _load_bazibo(env: Mapping[str, str], *, supporter: SupporterSettings | None)
 # Android app has no internet permission, the iOS app never takes a code), so
 # the origins are the website's only.
 
+_NINES_LINK_BASE_RE = re.compile(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9._/-]*)?#unlock=")
 _NINES_DEFAULT_ORIGINS = ("https://worldofnines.com", "https://mwest2020.github.io")
 
 # var -> (attribute, default). 5 devices, not Bazibo's 10: Nines is for one
@@ -1061,10 +1066,18 @@ def _load_nines(env: Mapping[str, str], *, supporter: SupporterSettings | None) 
     if reply_to is not None and not bmc.valid_recipient(reply_to):
         raise SettingsError(f"NETNL_NINES_MAIL_REPLY_TO must be one plain address: got {reply_to!r}")
 
+    link_base = (env.get("NETNL_NINES_LINK_BASE") or "").strip() or None
+    if link_base is not None and not _NINES_LINK_BASE_RE.fullmatch(link_base):
+        raise SettingsError(
+            "NETNL_NINES_LINK_BASE must be an https:// address ending in #unlock= "
+            f"(a preview's page): got {link_base!r}"
+        )
+
     return BaziboSettings(
         signing_seed=seed,
         public_key=public_key,
         enabled=True,
+        link_base=link_base,
         extra_id=None,
         extra_title=None,
         min_amount=Decimal("0"),

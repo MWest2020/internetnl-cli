@@ -319,7 +319,7 @@ def _product_routes(
 
     def _issued(code: str, code_id: str, *, replayed: bool) -> JSONResponse:
         return _reply(200, {
-            "code_id": code_id, "code": code, "links": list(bazibo.links(code, fmt)),
+            "code_id": code_id, "code": code, "links": list(bazibo.links(code, fmt, bz.link_base)),
             "replayed": replayed,
         })
 

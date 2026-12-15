@@ -202,7 +202,7 @@ def _process(
             bz.signing_seed, day=bazibo.day_from_iso(created_at), code_id=bytes.fromhex(code_id),
             fmt=fmt,
         )
-        link, link_pages = bazibo.links(code, fmt)
+        link, link_pages = bazibo.links(code, fmt, bz.link_base)
         build = mail.build_nines_mail if product == "nines" else mail.build_bazibo_mail
         code_mail = build(
             to=delivery.email, code=code, link=link, link_pages=link_pages,

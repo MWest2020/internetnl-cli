@@ -167,7 +167,11 @@ def verify(public_key: bytes, code: object, fmt: CodeFormat = BAZIBO) -> Verifie
     return VerifiedCode(code_id=payload[6:], day=day)
 
 
-def links(code: str, fmt: CodeFormat = BAZIBO) -> tuple[str, str]:
+def links(code: str, fmt: CodeFormat = BAZIBO, base: str | None = None) -> tuple[str, str]:
     """The two deep links for a code. A v1 code is base64url plus `.` and
-    its prefix only, so it needs no URL-escaping."""
+    its prefix only, so it needs no URL-escaping. `base` (an operator's
+    `NETNL_NINES_LINK_BASE`, a preview's address ending in `#unlock=`)
+    replaces both."""
+    if base is not None:
+        return base + code, base + code
     return fmt.link_primary + code, fmt.link_pages + code

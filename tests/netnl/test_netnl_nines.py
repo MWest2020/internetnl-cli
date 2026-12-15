@@ -409,3 +409,16 @@ def test_nines_admin_is_off_without_its_token_or_its_key(nines_env, supporter_en
     assert admin.post("/nines/admin/mint", headers=AUTH).json() == {"error": "off"}
     admin, _ = _admin(nines_env, clock)
     assert admin.post("/nines/admin/mint", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_a_preview_link_base_points_mail_and_claim_at_the_preview(shop_env, fake_opener, clock, recording_sender):
+    base = "https://nines-hints-preview.pages.dev/#unlock="
+    client, _ = _client(dict(shop_env, NETNL_NINES_LINK_BASE=base), fake_opener, clock, recording_sender,
+                        stripe_fetch=lambda key, sid: session(sid=sid))
+    page = client.get("/nines/claim", params={"session_id": "cs_test_p1"}).text
+    code = page.split('<div class="code">')[1].split("</div>")[0]
+    assert f'href="{base}{code}"' in page and "worldofnines.com/play" not in page
+    post_event(client, clock, session(sid="cs_test_p1"))
+    assert f"{base}{code}" in recording_sender.sent[0].body
+    for bad in ("http://x.example/#unlock=", "https://x.example/", "https://x.example/#unlock=<x>"):
+        assert load(dict(shop_env, NETNL_NINES_LINK_BASE=bad)).nines is None
