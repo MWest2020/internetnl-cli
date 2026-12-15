@@ -226,7 +226,7 @@ def create_app(
         response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():
             response.headers[name] = value
-        if request.url.path == bazibo_claim.PATH and response.headers.get(
+        if request.url.path in bazibo_claim.PATHS.values() and response.headers.get(
             "content-type", ""
         ).startswith("text/html"):
             # The claim page's own CSP: the default plus its one inline
@@ -246,7 +246,8 @@ def create_app(
         response = await call_next(request)
         for name, value in demo.demo_response_headers(request, settings).items():
             response.headers[name] = value
-        # openspec/changes/add-bazibo-unlock: same idea for `/bazibo/*`.
+        # openspec/changes/add-bazibo-unlock: same idea for `/bazibo/*`
+        # (and Nines' `/nines/*`).
         for name, value in bazibo_activation.response_headers(request, settings).items():
             response.headers[name] = value
         return response
@@ -549,5 +550,17 @@ def create_app(
         # The claim page (design.md D14): only while NETNL_STRIPE_API_KEY
         # is set too.
         bazibo_claim.register_routes(app, settings)
+
+    if settings.nines is not None and settings.nines.stripe_webhook_secret:
+        # Nines' Stripe Payment Link (MWest2020/nines #82): its own endpoint
+        # (`NETNL_NINES_STRIPE_WEBHOOK_SECRET` is that endpoint's secret, so
+        # Bazibo's endpoint and secret are untouched), and its claim page.
+        nines_settings = settings.nines
+
+        @app.post("/webhooks/stripe/nines")
+        async def webhook_stripe_nines(request: Request) -> dict:
+            return await stripe_webhook.handle(request, settings, nines_settings)
+
+        bazibo_claim.register_routes(app, settings, nines_settings)
 
     return app

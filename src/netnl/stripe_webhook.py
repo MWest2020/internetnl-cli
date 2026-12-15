@@ -37,7 +37,7 @@ from starlette.concurrency import run_in_threadpool
 
 from netnl import bazibo_issuance, bmc, mail
 from netnl.errors import NetnlHTTPError
-from netnl.settings import Settings
+from netnl.settings import BaziboSettings, Settings
 
 _logger = logging.getLogger("netnl.stripe")
 
@@ -100,8 +100,11 @@ async def _read_bounded_body(request: Request) -> bytes:
     return bytes(body)
 
 
-async def handle(request: Request, settings: Settings) -> dict:
-    bz = settings.bazibo
+async def handle(request: Request, settings: Settings, bz: BaziboSettings | None = None) -> dict:
+    """`bz`: the product whose endpoint this is (`settings.nines` for
+    `POST /webhooks/stripe/nines`, with its own endpoint secret and Payment
+    Link); Bazibo's when not given. A session of another link is ignored."""
+    bz = bz if bz is not None else settings.bazibo
     assert bz is not None and bz.stripe_webhook_secret and settings.supporter is not None
 
     raw = await _read_bounded_body(request)
@@ -165,12 +168,12 @@ async def handle(request: Request, settings: Settings) -> dict:
 
     outcome, code_id = await run_in_threadpool(
         bazibo_issuance._process, settings, delivery, decision, now, request.app.state.sender,
-        ref, False, "stripe",
+        ref, False, "stripe", bz,
     )
     if code_id:
-        _logger.info("event=bazibo-%s source=stripe txn_id=%s code_id=%s", outcome, ref, code_id)
+        _logger.info("event=%s-%s source=stripe txn_id=%s code_id=%s", bz.product, outcome, ref, code_id)
     else:
-        _logger.info("event=bazibo-%s source=stripe txn_id=%s", outcome, ref)
+        _logger.info("event=%s-%s source=stripe txn_id=%s", bz.product, outcome, ref)
     if outcome in ("issued", "duplicate"):
         return {"status": "ok"}
     return {"status": "ignored"}

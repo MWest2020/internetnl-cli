@@ -147,6 +147,44 @@ CREATE TABLE IF NOT EXISTS bazibo_watch (
     seen_at TEXT NOT NULL,
     alerted_at TEXT
 );
+
+-- Nines web unlock codes (MWest2020/nines #50 and #82, Mark 15 Dec 2026):
+-- the same four tables as Bazibo's, of the same shape and the same privacy
+-- (a code id, a keyed hash of a random device id, dates; never an email, a
+-- code, an IP), so a Nines row can never touch a Bazibo one.
+CREATE TABLE IF NOT EXISTS nines_issuance (
+    id INTEGER PRIMARY KEY,
+    txn_id TEXT NOT NULL UNIQUE,
+    code_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_nines_issuance_created_at
+    ON nines_issuance (created_at);
+
+CREATE TABLE IF NOT EXISTS nines_device (
+    id INTEGER PRIMARY KEY,
+    code_id TEXT NOT NULL,
+    device_hash TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    UNIQUE (code_id, device_hash)
+);
+
+CREATE TABLE IF NOT EXISTS nines_revoked (
+    code_id TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    revoked_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nines_watch (
+    txn_id TEXT PRIMARY KEY,
+    seen_at TEXT NOT NULL,
+    alerted_at TEXT
+);
 """
 
 # Valid values for `supporter_issuance.state` (openspec/changes/
@@ -614,10 +652,25 @@ def count_issuances_since(conn: sqlite3.Connection, cutoff_iso: str) -> int:
 # hand issue) takes the row over like a `failed` one and mails the same code.
 BAZIBO_SHOWN = "shown"
 
+# The products whose unlock codes this facade issues and counts (Nines #50,
+# #82: Mark, 15 Dec 2026). Each has its own four tables of the same shape
+# (`<product>_issuance`, `_device`, `_revoked`, `_watch`), so a Nines row can
+# never touch a Bazibo one; every function below takes `product` and defaults
+# to Bazibo, whose SQL is unchanged. The table name comes from this fixed
+# list only, never from input.
+UNLOCK_PRODUCTS = ("bazibo", "nines")
+_UNLOCK_TABLES = ("issuance", "device", "revoked", "watch")
 
-def find_bazibo_issuance(conn: sqlite3.Connection, txn_id: str) -> sqlite3.Row | None:
+
+def _tbl(product: str, kind: str) -> str:
+    if product not in UNLOCK_PRODUCTS or kind not in _UNLOCK_TABLES:
+        raise ValueError(f"unknown unlock table: {product!r} {kind!r}")
+    return f"{product}_{kind}"
+
+
+def find_bazibo_issuance(conn: sqlite3.Connection, txn_id: str, product: str = "bazibo") -> sqlite3.Row | None:
     return conn.execute(
-        "SELECT * FROM bazibo_issuance WHERE txn_id = ?", (txn_id,)
+        f"SELECT * FROM {_tbl(product, 'issuance')} WHERE txn_id = ?", (txn_id,)
     ).fetchone()
 
 
@@ -630,9 +683,10 @@ def insert_bazibo_issuance(
     attempts: int,
     created_at: str,
     updated_at: str,
+    product: str = "bazibo",
 ) -> None:
     conn.execute(
-        "INSERT INTO bazibo_issuance "
+        f"INSERT INTO {_tbl(product, 'issuance')} "
         "(txn_id, code_id, state, attempts, created_at, updated_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         (txn_id, code_id, state, attempts, created_at, updated_at),
@@ -647,6 +701,7 @@ def update_bazibo_issuance(
     attempts: int,
     updated_at: str,
     expected_attempts: int | None = None,
+    product: str = "bazibo",
 ) -> bool:
     """`code_id` and `created_at` are never changed: a retry re-sends the
     same code. `expected_attempts` makes an outcome write conditional on no
@@ -655,29 +710,29 @@ def update_bazibo_issuance(
     """
     if expected_attempts is not None:
         cur = conn.execute(
-            "UPDATE bazibo_issuance SET state = ?, attempts = ?, updated_at = ? "
+            f"UPDATE {_tbl(product, 'issuance')} SET state = ?, attempts = ?, updated_at = ? "
             "WHERE txn_id = ? AND attempts = ?",
             (state, attempts, updated_at, txn_id, expected_attempts),
         )
     else:
         cur = conn.execute(
-            "UPDATE bazibo_issuance SET state = ?, attempts = ?, updated_at = ? "
+            f"UPDATE {_tbl(product, 'issuance')} SET state = ?, attempts = ?, updated_at = ? "
             "WHERE txn_id = ?",
             (state, attempts, updated_at, txn_id),
         )
     return cur.rowcount > 0
 
 
-def set_bazibo_issuance_code_id(conn: sqlite3.Connection, txn_id: str, code_id: str) -> None:
+def set_bazibo_issuance_code_id(conn: sqlite3.Connection, txn_id: str, code_id: str, product: str = "bazibo") -> None:
     """Only for a row that has none yet (an `undeliverable` row taken over
     by a manual issue); never replaces an existing code id."""
     conn.execute(
-        "UPDATE bazibo_issuance SET code_id = ? WHERE txn_id = ? AND code_id = ''",
+        f"UPDATE {_tbl(product, 'issuance')} SET code_id = ? WHERE txn_id = ? AND code_id = ''",
         (code_id, txn_id),
     )
 
 
-def bazibo_session_rows(conn: sqlite3.Connection, txn_id: str) -> list[sqlite3.Row]:
+def bazibo_session_rows(conn: sqlite3.Connection, txn_id: str, product: str = "bazibo") -> list[sqlite3.Row]:
     """The row for `txn_id` plus its hand resends (`<txn_id>-resend<N>`,
     runbook bazibo-nl "Bounces"), newest first. `txn_id` must not contain
     GLOB metacharacters (`*?[`); the claim page only passes a validated
@@ -685,7 +740,7 @@ def bazibo_session_rows(conn: sqlite3.Connection, txn_id: str) -> list[sqlite3.R
     if any(ch in txn_id for ch in "*?[]"):
         raise ValueError("txn_id contains GLOB metacharacters")
     return conn.execute(
-        "SELECT * FROM bazibo_issuance WHERE txn_id = ? OR txn_id GLOB ? "
+        f"SELECT * FROM {_tbl(product, 'issuance')} WHERE txn_id = ? OR txn_id GLOB ? "
         "ORDER BY created_at DESC, id DESC",
         (txn_id, txn_id + "-resend[0-9]*"),
     ).fetchall()
@@ -698,12 +753,12 @@ def bazibo_session_rows(conn: sqlite3.Connection, txn_id: str) -> list[sqlite3.R
 ADMIN_TXN_PREFIX = "admin-"
 
 
-def count_bazibo_issuances_since(conn: sqlite3.Connection, cutoff_iso: str) -> int:
+def count_bazibo_issuances_since(conn: sqlite3.Connection, cutoff_iso: str, product: str = "bazibo") -> int:
     """The buyers' hourly cap (`NETNL_SUPPORTER_MAX_PER_HOUR`). Codes minted
     through `netnl-admin-serve` (`admin-*`) have their own caps and never
     count here, so operator mints cannot block a paying buyer."""
     row = conn.execute(
-        "SELECT COUNT(*) AS n FROM bazibo_issuance WHERE created_at >= ? "
+        f"SELECT COUNT(*) AS n FROM {_tbl(product, 'issuance')} WHERE created_at >= ? "
         "AND txn_id NOT GLOB ?",
         (cutoff_iso, ADMIN_TXN_PREFIX + "*"),
     ).fetchone()
@@ -711,7 +766,7 @@ def count_bazibo_issuances_since(conn: sqlite3.Connection, cutoff_iso: str) -> i
 
 
 def count_admin_bazibo_issuances_since(
-    conn: sqlite3.Connection, prefix: str, cutoff_iso: str
+    conn: sqlite3.Connection, prefix: str, cutoff_iso: str, product: str = "bazibo"
 ) -> int:
     """Codes minted through `netnl-admin-serve` (`txn_id` starting with
     `prefix`) at or after `cutoff_iso`: its hourly and daily cap, counted
@@ -719,101 +774,101 @@ def count_admin_bazibo_issuances_since(
     if not prefix or any(ch in prefix for ch in "*?[]"):
         raise ValueError("prefix must be non-empty, without GLOB metacharacters")
     row = conn.execute(
-        "SELECT COUNT(*) AS n FROM bazibo_issuance WHERE txn_id GLOB ? AND created_at >= ?",
+        f"SELECT COUNT(*) AS n FROM {_tbl(product, 'issuance')} WHERE txn_id GLOB ? AND created_at >= ?",
         (prefix + "*", cutoff_iso),
     ).fetchone()
     return int(row["n"])
 
 
-def bazibo_revocation(conn: sqlite3.Connection, code_id: str) -> sqlite3.Row | None:
+def bazibo_revocation(conn: sqlite3.Connection, code_id: str, product: str = "bazibo") -> sqlite3.Row | None:
     return conn.execute(
-        "SELECT * FROM bazibo_revoked WHERE code_id = ?", (code_id,)
+        f"SELECT * FROM {_tbl(product, 'revoked')} WHERE code_id = ?", (code_id,)
     ).fetchone()
 
 
-def revoke_bazibo_code(conn: sqlite3.Connection, code_id: str, *, reason: str, at: str) -> bool:
+def revoke_bazibo_code(conn: sqlite3.Connection, code_id: str, *, reason: str, at: str, product: str = "bazibo") -> bool:
     cur = conn.execute(
-        "INSERT OR IGNORE INTO bazibo_revoked (code_id, reason, revoked_at) VALUES (?, ?, ?)",
+        f"INSERT OR IGNORE INTO {_tbl(product, 'revoked')} (code_id, reason, revoked_at) VALUES (?, ?, ?)",
         (code_id, reason, at),
     )
     return cur.rowcount > 0
 
 
-def unrevoke_bazibo_code(conn: sqlite3.Connection, code_id: str) -> bool:
-    cur = conn.execute("DELETE FROM bazibo_revoked WHERE code_id = ?", (code_id,))
+def unrevoke_bazibo_code(conn: sqlite3.Connection, code_id: str, product: str = "bazibo") -> bool:
+    cur = conn.execute(f"DELETE FROM {_tbl(product, 'revoked')} WHERE code_id = ?", (code_id,))
     return cur.rowcount > 0
 
 
-def find_bazibo_device(conn: sqlite3.Connection, code_id: str, device_hash: str) -> sqlite3.Row | None:
+def find_bazibo_device(conn: sqlite3.Connection, code_id: str, device_hash: str, product: str = "bazibo") -> sqlite3.Row | None:
     return conn.execute(
-        "SELECT id, first_seen, last_seen FROM bazibo_device WHERE code_id = ? AND device_hash = ?",
+        f"SELECT id, first_seen, last_seen FROM {_tbl(product, 'device')} WHERE code_id = ? AND device_hash = ?",
         (code_id, device_hash),
     ).fetchone()
 
 
-def insert_bazibo_device(conn: sqlite3.Connection, code_id: str, device_hash: str, day: str) -> int:
+def insert_bazibo_device(conn: sqlite3.Connection, code_id: str, device_hash: str, day: str, product: str = "bazibo") -> int:
     cur = conn.execute(
-        "INSERT INTO bazibo_device (code_id, device_hash, first_seen, last_seen) VALUES (?, ?, ?, ?)",
+        f"INSERT INTO {_tbl(product, 'device')} (code_id, device_hash, first_seen, last_seen) VALUES (?, ?, ?, ?)",
         (code_id, device_hash, day, day),
     )
     return int(cur.lastrowid)
 
 
-def touch_bazibo_device(conn: sqlite3.Connection, row_id: int, day: str) -> None:
-    conn.execute("UPDATE bazibo_device SET last_seen = ? WHERE id = ?", (day, row_id))
+def touch_bazibo_device(conn: sqlite3.Connection, row_id: int, day: str, product: str = "bazibo") -> None:
+    conn.execute(f"UPDATE {_tbl(product, 'device')} SET last_seen = ? WHERE id = ?", (day, row_id))
 
 
-def count_bazibo_devices(conn: sqlite3.Connection, code_id: str) -> int:
+def count_bazibo_devices(conn: sqlite3.Connection, code_id: str, product: str = "bazibo") -> int:
     row = conn.execute(
-        "SELECT COUNT(*) AS n FROM bazibo_device WHERE code_id = ?", (code_id,)
+        f"SELECT COUNT(*) AS n FROM {_tbl(product, 'device')} WHERE code_id = ?", (code_id,)
     ).fetchone()
     return int(row["n"])
 
 
 def count_bazibo_device_rows(
-    conn: sqlite3.Connection, code_id: str, device_hash: str | None = None
+    conn: sqlite3.Connection, code_id: str, device_hash: str | None = None, product: str = "bazibo"
 ) -> int:
     """Rows `delete_bazibo_device_rows` would remove: all of a code's
     devices, or only the one with `device_hash`."""
     if device_hash is None:
-        return count_bazibo_devices(conn, code_id)
+        return count_bazibo_devices(conn, code_id, product)
     row = conn.execute(
-        "SELECT COUNT(*) AS n FROM bazibo_device WHERE code_id = ? AND device_hash = ?",
+        f"SELECT COUNT(*) AS n FROM {_tbl(product, 'device')} WHERE code_id = ? AND device_hash = ?",
         (code_id, device_hash),
     ).fetchone()
     return int(row["n"])
 
 
 def delete_bazibo_device_rows(
-    conn: sqlite3.Connection, code_id: str, device_hash: str | None = None
+    conn: sqlite3.Connection, code_id: str, device_hash: str | None = None, product: str = "bazibo"
 ) -> int:
     """`netnl-admin bazibo forget-devices`: delete a code's device rows (or
     the one with `device_hash`) and nothing else. `bazibo_issuance` and
     `bazibo_revoked` are not touched, so the code stays valid (or revoked)
     and a later activation counts as a new device."""
     if device_hash is None:
-        cur = conn.execute("DELETE FROM bazibo_device WHERE code_id = ?", (code_id,))
+        cur = conn.execute(f"DELETE FROM {_tbl(product, 'device')} WHERE code_id = ?", (code_id,))
     else:
         cur = conn.execute(
-            "DELETE FROM bazibo_device WHERE code_id = ? AND device_hash = ?",
+            f"DELETE FROM {_tbl(product, 'device')} WHERE code_id = ? AND device_hash = ?",
             (code_id, device_hash),
         )
     return int(cur.rowcount)
 
 
-def bazibo_code_id_issued(conn: sqlite3.Connection, code_id: str) -> bool:
+def bazibo_code_id_issued(conn: sqlite3.Connection, code_id: str, product: str = "bazibo") -> bool:
     """Whether any purchase row carries this code id."""
     row = conn.execute(
-        "SELECT 1 FROM bazibo_issuance WHERE code_id = ? LIMIT 1", (code_id,)
+        f"SELECT 1 FROM {_tbl(product, 'issuance')} WHERE code_id = ? LIMIT 1", (code_id,)
     ).fetchone()
     return row is not None
 
 
-def bazibo_device_rank(conn: sqlite3.Connection, code_id: str, row_id: int) -> int:
+def bazibo_device_rank(conn: sqlite3.Connection, code_id: str, row_id: int, product: str = "bazibo") -> int:
     """1-based position of this device among the code's devices, by
     insertion order. Accepted iff rank <= NETNL_BAZIBO_DEVICE_LIMIT."""
     row = conn.execute(
-        "SELECT COUNT(*) AS n FROM bazibo_device WHERE code_id = ? AND id <= ?",
+        f"SELECT COUNT(*) AS n FROM {_tbl(product, 'device')} WHERE code_id = ? AND id <= ?",
         (code_id, row_id),
     ).fetchone()
     return int(row["n"])
@@ -822,10 +877,10 @@ def bazibo_device_rank(conn: sqlite3.Connection, code_id: str, row_id: int) -> i
 # --- Bazibo watch (`netnl-admin bazibo watch`) -------------------------------
 
 
-def watch_bazibo(conn: sqlite3.Connection, txn_id: str, seen_at: str) -> None:
+def watch_bazibo(conn: sqlite3.Connection, txn_id: str, seen_at: str, product: str = "bazibo") -> None:
     """Note a transaction that qualified for a code (first sighting wins)."""
     conn.execute(
-        "INSERT OR IGNORE INTO bazibo_watch (txn_id, seen_at) VALUES (?, ?)", (txn_id, seen_at)
+        f"INSERT OR IGNORE INTO {_tbl(product, 'watch')} (txn_id, seen_at) VALUES (?, ?)", (txn_id, seen_at)
     )
 
 

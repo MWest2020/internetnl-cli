@@ -33,6 +33,10 @@ middleware in `api.py`) and has a CSP of its own that allows only the
 page's own inline stylesheet, by hash.
 
 Logged: the outcome, the session id and the code id. Never the code.
+
+Nines (MWest2020/nines #82, Mark 15 Dec 2026) has the same page at
+`GET /nines/claim`, for its own Payment Link, key and tables
+(`settings.nines`), with its own texts.
 """
 
 from __future__ import annotations
@@ -65,9 +69,12 @@ from netnl.settings import BaziboSettings, Settings
 _logger = logging.getLogger("netnl.bazibo")
 
 PATH = "/bazibo/claim"
+NINES_PATH = "/nines/claim"
+PATHS = {"bazibo": PATH, "nines": NINES_PATH}
 # What the Payment Link's after-completion redirect is set to; Stripe fills
 # in the session id.
 REDIRECT_URL = "https://api.westerweel.work/bazibo/claim?session_id={CHECKOUT_SESSION_ID}"
+NINES_REDIRECT_URL = "https://api.westerweel.work/nines/claim?session_id={CHECKOUT_SESSION_ID}"
 
 STRIPE_API = "https://api.stripe.com"
 STRIPE_TIMEOUT_SECONDS = 10
@@ -164,7 +171,8 @@ _WINDOW_SECONDS = 60.0
 
 _rate_lock = threading.Lock()
 _rate: "OrderedDict[str, deque[float]]" = OrderedDict()
-_global: "deque[float]" = deque()
+# One global window per product, so Nines' claims can never use up Bazibo's.
+_global: "dict[str, deque[float]]" = {}
 
 
 def reset_state() -> None:
@@ -196,9 +204,9 @@ def _allow(key: str, per_minute: int, now: float) -> bool:
         return _take(bucket, per_minute, now)
 
 
-def _allow_global(per_minute: int, now: float) -> bool:
+def _allow_global(per_minute: int, now: float, product: str = "bazibo") -> bool:
     with _rate_lock:
-        return _take(_global, per_minute, now)
+        return _take(_global.setdefault(product, deque()), per_minute, now)
 
 
 # --- the code for a session ----------------------------------------------
@@ -211,7 +219,7 @@ class Claimed:
     new: bool
 
 
-def claim(conn: sqlite3.Connection, session_id: str, now: datetime) -> Claimed | None:
+def claim(conn: sqlite3.Connection, session_id: str, now: datetime, product: str = "bazibo") -> Claimed | None:
     """The code id to show for a paid session, or `None` when the session
     has codes and every one is revoked. One `BEGIN IMMEDIATE` step, so a
     concurrent webhook or a second claim sees the row this one writes and
@@ -232,14 +240,14 @@ def claim(conn: sqlite3.Connection, session_id: str, now: datetime) -> Claimed |
         primary = None
         chosen = None
         any_code = False
-        for row in store.bazibo_session_rows(conn, session_id):
+        for row in store.bazibo_session_rows(conn, session_id, product):
             if row["txn_id"] == session_id:
                 primary = row
             elif not resend_re.fullmatch(row["txn_id"]):
                 continue
             if row["code_id"]:
                 any_code = True
-                if chosen is None and store.bazibo_revocation(conn, row["code_id"]) is None:
+                if chosen is None and store.bazibo_revocation(conn, row["code_id"], product) is None:
                     chosen = Claimed(code_id=row["code_id"], created_at=row["created_at"], new=False)
 
         if chosen is None and not any_code:
@@ -247,15 +255,15 @@ def claim(conn: sqlite3.Connection, session_id: str, now: datetime) -> Claimed |
             if primary is None:
                 store.insert_bazibo_issuance(
                     conn, txn_id=session_id, code_id=code_id, state=store.BAZIBO_SHOWN,
-                    attempts=0, created_at=now_iso, updated_at=now_iso,
+                    attempts=0, created_at=now_iso, updated_at=now_iso, product=product,
                 )
-                store.watch_bazibo(conn, session_id, now_iso)
+                store.watch_bazibo(conn, session_id, now_iso, product)
                 created_at = now_iso
             else:
-                store.set_bazibo_issuance_code_id(conn, session_id, code_id)
+                store.set_bazibo_issuance_code_id(conn, session_id, code_id, product)
                 created_at = primary["created_at"]
             store.record_audit(
-                conn, at=now_iso, credential=None, event="bazibo-claim-issue",
+                conn, at=now_iso, credential=None, event=f"{product}-claim-issue",
                 detail=f"txn={mail.safe_ref(session_id)} code_id={code_id}",
             )
             chosen = Claimed(code_id=code_id, created_at=created_at, new=True)
@@ -265,18 +273,18 @@ def claim(conn: sqlite3.Connection, session_id: str, now: datetime) -> Claimed |
             # which the webhook skips, so it never mails a fresh code either.
             tie = chosen or next(
                 Claimed(code_id=row["code_id"], created_at=row["created_at"], new=False)
-                for row in store.bazibo_session_rows(conn, session_id)
+                for row in store.bazibo_session_rows(conn, session_id, product)
                 if row["code_id"] and resend_re.fullmatch(row["txn_id"])
             )
             store.insert_bazibo_issuance(
                 conn, txn_id=session_id, code_id=tie.code_id,
                 state=store.BAZIBO_SHOWN if chosen is not None else store.SUPPORTER_UNDELIVERABLE,
-                attempts=0, created_at=tie.created_at, updated_at=now_iso,
+                attempts=0, created_at=tie.created_at, updated_at=now_iso, product=product,
             )
             if chosen is not None:
-                store.watch_bazibo(conn, session_id, now_iso)
+                store.watch_bazibo(conn, session_id, now_iso, product)
             store.record_audit(
-                conn, at=now_iso, credential=None, event="bazibo-claim-tie",
+                conn, at=now_iso, credential=None, event=f"{product}-claim-tie",
                 detail=f"txn={mail.safe_ref(session_id)} code_id={tie.code_id}",
             )
         conn.execute("COMMIT")
@@ -286,29 +294,29 @@ def claim(conn: sqlite3.Connection, session_id: str, now: datetime) -> Claimed |
     return chosen
 
 
-def known(conn: sqlite3.Connection, session_id: str) -> bool:
+def known(conn: sqlite3.Connection, session_id: str, product: str = "bazibo") -> bool:
     """Whether the session already has a code: a row only a signed webhook,
     an earlier verified claim or an operator writes. Such sessions are not
     charged to the global lookup cap, so random ids cannot crowd out real
     buyers (they are still verified with Stripe)."""
     return any(
-        row["code_id"] for row in store.bazibo_session_rows(conn, session_id)
+        row["code_id"] for row in store.bazibo_session_rows(conn, session_id, product)
         if row["txn_id"] == session_id
     )
 
 
-def _known_blocking(settings: Settings, session_id: str) -> bool:
+def _known_blocking(settings: Settings, session_id: str, product: str = "bazibo") -> bool:
     conn = store.connect(settings.db)
     try:
-        return known(conn, session_id)
+        return known(conn, session_id, product)
     finally:
         conn.close()
 
 
-def _claim_blocking(settings: Settings, session_id: str, now: datetime) -> Claimed | None:
+def _claim_blocking(settings: Settings, session_id: str, now: datetime, product: str = "bazibo") -> Claimed | None:
     conn = store.connect(settings.db)
     try:
-        return claim(conn, session_id, now)
+        return claim(conn, session_id, now, product)
     finally:
         conn.close()
 
@@ -347,7 +355,7 @@ _PAGE = """\
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
-{refresh}<title>Bazibo</title>
+{refresh}<title>{title}</title>
 <style>{css}</style>
 </head>
 <body>
@@ -373,6 +381,25 @@ _CODE_BODY = """\
 <hr>
 <p class="small">We hebben de code ook naar je gemaild. Komt die mail niet aan, bewaar dan deze code. De code werkt in alle browsers van je gezin (tot {device_limit} apparaten) en in de Android-app vanaf versie 1.17 (Instellingen › Al een code?), niet in de iPhone- en iPad-app.<br>
 <span lang="en" class="en">We also mailed it to you. If that mail does not arrive, keep this code. It works in every browser of your family (up to {device_limit} devices) and in the Android app from version 1.17 (Settings › Already have a code?), not in the iPhone and iPad app.</span></p>
+{contact}"""
+
+# Nines (MWest2020/nines #82): web only. It names the Android app's own way
+# to buy, and the iOS app not at all.
+_NINES_CODE_BODY = """\
+<h1>Dank je wel! <span lang="en" class="en">Thank you!</span></h1>
+<p>Je betaling is gelukt. Hier is je code: hij ontgrendelt alles na Junior Village.<br>
+<span lang="en" class="en">Your payment went through. Here is your code: it unlocks everything after Junior Village.</span></p>
+<a class="btn" href="{link}">Open Nines<span lang="en">Open Nines</span></a>
+<p class="small">Speel je op een andere computer? Scan de QR-code met dat apparaat, of open daar de link uit je mail.<br>
+<span lang="en" class="en">Playing on another computer? Scan the QR code with that device, or open the link from your mail there.</span></p>
+<div class="qr" role="img" aria-label="QR-code / QR code">{qr}</div>
+<p class="small">Of vul de code zelf in bij de slagboom naar Medior City: <span lang="en" class="en">Or enter the code yourself at the barrier to Medior City:</span></p>
+<div class="code">{code}</div>
+<p class="small">Werkt de knop niet? <a href="{link_pages}">Gebruik deze link</a>.
+<span lang="en" class="en">Button not working? <a href="{link_pages}">Use this link</a>.</span></p>
+<hr>
+<p class="small">We hebben de code ook naar je gemaild. Komt die mail niet aan, bewaar dan deze code. De code werkt in de browser op maximaal {device_limit} apparaten. In de Android-app koop je via Google Play.<br>
+<span lang="en" class="en">We also mailed it to you. If that mail does not arrive, keep this code. It works in the browser on up to {device_limit} devices. In the Android app you buy through Google Play.</span></p>
 {contact}"""
 
 _CONTACT = """<p class="small">Vragen? <span lang="en" class="en">Questions?</span> <a href="mailto:{addr}">{addr}</a></p>"""
@@ -424,9 +451,9 @@ def _contact(bz: BaziboSettings) -> str:
     return _CONTACT.format(addr=html.escape(addr, quote=True)) if addr else ""
 
 
-def _page(body: str, *, refresh: bool = False) -> str:
+def _page(body: str, *, refresh: bool = False, title: str = "Bazibo") -> str:
     return _PAGE.format(
-        css=_CSS, body=body,
+        css=_CSS, body=body, title=title,
         refresh='<meta http-equiv="refresh" content="15">\n' if refresh else "",
     )
 
@@ -437,26 +464,31 @@ def render_code(code: str, bz: BaziboSettings) -> str:
     and operator settings, every one escaped."""
     import segno
 
-    link, link_pages = bazibo.links(code)
+    nines = bz.product == "nines"
+    link, link_pages = bazibo.links(code, bazibo.FORMATS[bz.product], bz.link_base)
     qr = segno.make(link, error="m", micro=False).svg_inline(scale=5, border=4, light="#fff")
-    return _page(_CODE_BODY.format(
+    return _page((_NINES_CODE_BODY if nines else _CODE_BODY).format(
         link=html.escape(link, quote=True),
         link_pages=html.escape(link_pages, quote=True),
         code=html.escape(code, quote=True),
         qr=qr,
         device_limit=int(bz.device_limit),
         contact=_contact(bz),
-    ))
+    ), title="Nines" if nines else "Bazibo")
 
 
-def render_message(kind: str, bz: BaziboSettings | None, *, refresh: bool = False) -> str:
-    h_nl, p_nl, h_en, p_en = _MESSAGES[kind]
+def render_message(
+    kind: str, bz: BaziboSettings | None, *, refresh: bool = False, product: str | None = None
+) -> str:
+    product = product or (bz.product if bz is not None else "bazibo")
+    name = "Nines" if product == "nines" else "Bazibo"
+    h_nl, p_nl, h_en, p_en = (part.replace("Bazibo", name) for part in _MESSAGES[kind])
     body = (
         f"<h1>{html.escape(h_nl)}</h1>\n<p>{html.escape(p_nl)}</p>\n"
         f'<h1 lang="en" class="en">{html.escape(h_en)}</h1>\n<p lang="en" class="en">{html.escape(p_en)}</p>\n'
         + (_contact(bz) if bz is not None else "")
     )
-    return _page(body, refresh=refresh)
+    return _page(body, refresh=refresh, title=name)
 
 
 def _reply(status: int, content: str, headers: dict | None = None) -> HTMLResponse:
@@ -465,72 +497,75 @@ def _reply(status: int, content: str, headers: dict | None = None) -> HTMLRespon
     return HTMLResponse(content, status_code=status, headers=out)
 
 
-def register_routes(app: FastAPI, settings: Settings) -> None:
-    """Only while the Stripe webhook and `NETNL_STRIPE_API_KEY` are set;
-    without them `/bazibo/claim` is the ordinary 501."""
-    bz = settings.bazibo
+def register_routes(app: FastAPI, settings: Settings, bz: BaziboSettings | None = None) -> None:
+    """Only while the product's Stripe webhook and API key are set
+    (`NETNL_STRIPE_*`, or `NETNL_NINES_STRIPE_*` for `bz=settings.nines`);
+    without them its claim path is the ordinary 501."""
+    bz = bz if bz is not None else settings.bazibo
     if bz is None or not bz.stripe_webhook_secret or not bz.stripe_api_key:
         return
     api_key = bz.stripe_api_key
+    product = bz.product
+    path = PATHS[product]
+    # Bazibo's buckets are keyed on the IP alone, as before.
+    bucket = "" if product == "bazibo" else product + ":"
 
-    @app.get(PATH)
-    async def bazibo_claim(request: Request) -> HTMLResponse:
+    @app.get(path)
+    async def claim_page(request: Request) -> HTMLResponse:
         if not bz.enabled:
             return _reply(503, render_message("off", bz))
-        key = _client_ip_key(request, bz.client_ip_header)
+        key = bucket + _client_ip_key(request, bz.client_ip_header)
         if not _allow(key, bz.claim_per_minute, time.monotonic()):
             return _reply(429, render_message("rate", bz), {"Retry-After": "60"})
 
         values = request.query_params.getlist("session_id")
         session_id = values[0] if len(values) == 1 else ""
         if not _SESSION_RE.fullmatch(session_id):
-            _logger.info("event=bazibo-claim outcome=malformed")
+            _logger.info("event=%s-claim outcome=malformed", product)
             return _reply(404, render_message("unknown", bz))
         ref = mail.safe_ref(session_id)
 
         try:
-            seen = await run_in_threadpool(_known_blocking, settings, session_id)
+            seen = await run_in_threadpool(_known_blocking, settings, session_id, product)
         except sqlite3.Error:
             seen = False
-        if not seen and not _allow_global(GLOBAL_LOOKUPS_PER_MINUTE, time.monotonic()):
-            _logger.warning("event=bazibo-claim outcome=global-rate txn_id=%s", ref)
+        if not seen and not _allow_global(GLOBAL_LOOKUPS_PER_MINUTE, time.monotonic(), product):
+            _logger.warning("event=%s-claim outcome=global-rate txn_id=%s", product, ref)
             return _reply(429, render_message("rate", bz), {"Retry-After": "60"})
 
         fetch: Fetch = request.app.state.stripe_fetch
         try:
             session = await run_in_threadpool(fetch, api_key, session_id)
         except StripeNotFound:
-            _logger.info("event=bazibo-claim outcome=unknown txn_id=%s", ref)
+            _logger.info("event=%s-claim outcome=unknown txn_id=%s", product, ref)
             return _reply(404, render_message("unknown", bz))
         except StripeUnavailable as exc:
-            _logger.warning("event=bazibo-claim outcome=stripe-unavailable txn_id=%s reason=%s",
-                            ref, mail.safe_ref(str(exc)))
+            _logger.warning("event=%s-claim outcome=stripe-unavailable txn_id=%s reason=%s", product, ref, mail.safe_ref(str(exc)))
             return _reply(503, render_message("unavailable", bz), {"Retry-After": "60"})
 
         verdict = check_session(session, session_id=session_id, bz=bz)
         if verdict == "foreign":
-            _logger.info("event=bazibo-claim outcome=foreign txn_id=%s", ref)
+            _logger.info("event=%s-claim outcome=foreign txn_id=%s", product, ref)
             return _reply(404, render_message("unknown", bz))
         if verdict in ("unpaid", "pending"):
-            _logger.info("event=bazibo-claim outcome=%s txn_id=%s", verdict, ref)
+            _logger.info("event=%s-claim outcome=%s txn_id=%s", product, verdict, ref)
             return _reply(200, render_message("unpaid", bz, refresh=verdict == "pending"))
 
         try:
             claimed = await run_in_threadpool(
-                _claim_blocking, settings, session_id, request.app.state.now()
+                _claim_blocking, settings, session_id, request.app.state.now(), product
             )
         except sqlite3.OperationalError:
             # A locked database past the busy timeout: a friendly retry page,
             # not the JSON 500.
-            _logger.warning("event=bazibo-claim outcome=db-busy txn_id=%s", ref)
+            _logger.warning("event=%s-claim outcome=db-busy txn_id=%s", product, ref)
             return _reply(503, render_message("unavailable", bz), {"Retry-After": "60"})
         if claimed is None:
-            _logger.warning("event=bazibo-claim outcome=revoked txn_id=%s", ref)
+            _logger.warning("event=%s-claim outcome=revoked txn_id=%s", product, ref)
             return _reply(410, render_message("revoked", bz))
         code = bazibo.mint(
             bz.signing_seed, day=bazibo.day_from_iso(claimed.created_at),
-            code_id=bytes.fromhex(claimed.code_id),
+            code_id=bytes.fromhex(claimed.code_id), fmt=bazibo.FORMATS[product],
         )
-        _logger.info("event=bazibo-claim outcome=%s txn_id=%s code_id=%s",
-                     "issued" if claimed.new else "shown", ref, claimed.code_id)
+        _logger.info("event=%s-claim outcome=%s txn_id=%s code_id=%s", product, "issued" if claimed.new else "shown", ref, claimed.code_id)
         return _reply(200, render_code(code, bz))

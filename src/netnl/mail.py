@@ -378,12 +378,126 @@ def build_bazibo_mail(*, to: str, code: str, link: str, link_pages: str, device_
     )
 
 
-def build_bazibo_notify_mail(*, to: str, code_id: str, txn_id: str, source: str = "bmc") -> Mail:
-    """Operator notification (`NETNL_SUPPORTER_NOTIFY`): the code id,
-    payment reference and where it came from (`bmc` or `stripe`) only —
+def build_bazibo_notify_mail(
+    *, to: str, code_id: str, txn_id: str, source: str = "bmc", product: str = "bazibo"
+) -> Mail:
+    """Operator notification (`NETNL_SUPPORTER_NOTIFY`): the product, code
+    id, payment reference and where it came from (`bmc` or `stripe`) only —
     never the code, never the buyer's address."""
-    body = f"bazibo code issued ({source}): code id {code_id}, txn {txn_id}\n"
-    return Mail(to=to, subject="netnl: bazibo code issued", body=body)
+    body = f"{product} code issued ({source}): code id {code_id}, txn {txn_id}\n"
+    return Mail(to=to, subject=f"netnl: {product} code issued", body=body)
+
+
+# --- Nines unlock code mail (MWest2020/nines #82; Mark, 15 Dec 2026) --------
+# The same shape as Bazibo's: plain text plus HTML, the QR inline (`cid:`),
+# no remote resource. From "Nines <...>" (`build_sender`, product "nines").
+# Web only: the mail names the Android app's own way to buy and never sends
+# anyone from the app to the website (Google Play's payments policy).
+
+_NINES_SUBJECT = "Je Nines-code / Your Nines code"
+_NINES_QR_CID = "nines-qr@worldofnines.com"
+
+_NINES_BODY_TEMPLATE = """\
+(English below)
+
+Hoi!
+
+Dank je wel voor het steunen van Nines. Met deze link ontgrendel je alles na Junior Village, in de browser:
+
+  {link}
+
+Werkt die niet? Gebruik dan deze:
+
+  {link_pages}
+
+Of vul de code zelf in bij de slagboom naar Medior City:
+
+  {code}
+
+De code werkt in de browser op maximaal {device_limit} apparaten. Nines controleert hem één keer per apparaat bij onze server (de code en een willekeurig apparaatnummer; geen account, geen IP-adres bewaard). In de Android-app koop je via Google Play.
+
+Veel plezier!
+Mark, Nines
+
+------------------------------------------------------------
+
+Hi!
+
+Thank you for supporting Nines. This link unlocks everything after Junior Village, in the browser:
+
+  {link}
+
+If that does not work, use this one:
+
+  {link_pages}
+
+Or enter the code yourself at the barrier to Medior City:
+
+  {code}
+
+The code works in the browser on up to {device_limit} devices. Nines checks it once per device with our server (the code and a random device number; no account, no IP address kept). In the Android app you buy through Google Play.
+
+Have fun!
+Mark, Nines
+"""
+
+_NINES_HTML_TEMPLATE = """\
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nines</title>
+</head>
+<body style="margin:0; padding:0; background-color:#10181f; font-family:-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color:#1a1a1a;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+  <tr>
+    <td align="center" style="padding:24px 16px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px; width:100%; background-color:#ffffff; border-radius:12px;">
+        <tr>
+          <td style="padding:28px;">
+            <h1 style="margin:0 0 12px 0; font-size:20px;">Dank je wel!</h1>
+            <p style="margin:0 0 16px 0; font-size:15px; line-height:1.5;">Dank je wel voor het steunen van Nines. Met deze knop ontgrendel je alles na Junior Village, in de browser:</p>
+            <p style="margin:0 0 16px 0;"><a href="{link}" style="display:inline-block; padding:12px 18px; background-color:#1f6f8b; color:#ffffff; text-decoration:none; border-radius:8px; font-size:15px;">Open Nines</a></p>
+            <p style="margin:0 0 16px 0; font-size:13px; line-height:1.5;">Werkt die niet? <a href="{link_pages}" style="color:#1f6f8b;">Gebruik deze link</a>. Of scan de QR-code, of vul de code zelf in bij de slagboom naar Medior City:</p>
+            <p style="margin:0 0 16px 0; text-align:center;"><img src="cid:{qr_cid}" width="200" height="200" alt="QR-code met je Nines-link" style="display:inline-block; width:200px; height:200px;"></p>
+            <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#eef2f4; border-radius:6px; font-family:'SFMono-Regular', Consolas, Menlo, monospace; font-size:13px; word-break:break-all;">{code}</div>
+            <p style="margin:0 0 24px 0; font-size:13px; line-height:1.5; color:#555555;">De code werkt in de browser op maximaal {device_limit} apparaten. Nines controleert hem één keer per apparaat bij onze server (de code en een willekeurig apparaatnummer; geen account, geen IP-adres bewaard). In de Android-app koop je via Google Play.</p>
+            <hr style="border:none; border-top:1px solid #dde3e6; margin:0 0 24px 0;">
+            <h1 lang="en" style="margin:0 0 12px 0; font-size:20px;">Thank you!</h1>
+            <p lang="en" style="margin:0 0 16px 0; font-size:15px; line-height:1.5;">Thank you for supporting Nines. Open <a href="{link}" style="color:#1f6f8b;">this link</a> (or <a href="{link_pages}" style="color:#1f6f8b;">this one</a> if the first does not work), scan the QR code above, or enter the code above at the barrier to Medior City.</p>
+            <p lang="en" style="margin:0 0 16px 0; font-size:13px; line-height:1.5; color:#555555;">The code works in the browser on up to {device_limit} devices. Nines checks it once per device with our server (the code and a random device number; no account, no IP address kept). In the Android app you buy through Google Play.</p>
+            <p style="margin:0; font-size:14px;">Veel plezier! / Have fun!<br>Mark, Nines</p>
+          </td>
+        </tr>
+      </table>
+    </td>
+  </tr>
+</table>
+</body>
+</html>
+"""
+
+
+def build_nines_mail(*, to: str, code: str, link: str, link_pages: str, device_limit: int) -> Mail:
+    """Nines' code mail. Interpolates only the code, its two links (fixed
+    prefixes plus the code) and an operator-configured integer, every one
+    HTML-escaped in the HTML part, like `build_bazibo_mail`."""
+    body = _NINES_BODY_TEMPLATE.format(
+        link=link, link_pages=link_pages, code=code, device_limit=int(device_limit),
+    )
+    html_body = _NINES_HTML_TEMPLATE.format(
+        link=_html.escape(link, quote=True),
+        link_pages=_html.escape(link_pages, quote=True),
+        code=_html.escape(code, quote=True),
+        device_limit=int(device_limit),
+        qr_cid=_html.escape(_NINES_QR_CID, quote=True),
+    )
+    image = InlineImage(cid=_NINES_QR_CID, data=qr_png(link))
+    return Mail(
+        to=to, subject=_NINES_SUBJECT, body=body, html=html_body, inline_images=(image,),
+        product="nines",
+    )
 
 
 _SAFE_REF = re.compile(r"[^A-Za-z0-9_.:-]")
@@ -604,27 +718,35 @@ def build_sender(settings) -> Sender:
         password=cfg.smtp_password, from_addr=cfg.smtp_from, mode=cfg.smtp_mode,
         timeout=cfg.smtp_timeout,
     )
-    bz = settings.bazibo
-    if bz is None:
-        return main
-    identity = bz.mail
-    address = identity.from_addr or parseaddr(cfg.smtp_from)[1] or cfg.smtp_from
-    from_header = formataddr((identity.from_name, address))
-    relay = identity.relay
-    if relay is None:
-        bazibo = smtp_sender(
-            host=cfg.smtp_host, port=cfg.smtp_port, username=cfg.smtp_username,
-            password=cfg.smtp_password, from_addr=from_header, mode=cfg.smtp_mode,
-            timeout=cfg.smtp_timeout, reply_to=identity.reply_to,
-        )
-    else:
-        bazibo = smtp_sender(
+    def _identity(bz) -> Sender:
+        identity = bz.mail
+        address = identity.from_addr or parseaddr(cfg.smtp_from)[1] or cfg.smtp_from
+        from_header = formataddr((identity.from_name, address))
+        relay = identity.relay
+        if relay is None:
+            return smtp_sender(
+                host=cfg.smtp_host, port=cfg.smtp_port, username=cfg.smtp_username,
+                password=cfg.smtp_password, from_addr=from_header, mode=cfg.smtp_mode,
+                timeout=cfg.smtp_timeout, reply_to=identity.reply_to,
+            )
+        return smtp_sender(
             host=relay.host, port=relay.port, username=relay.username,
             password=relay.password, from_addr=from_header, mode=relay.mode,
             timeout=cfg.smtp_timeout, reply_to=identity.reply_to,
         )
 
+    # "nines" (MWest2020/nines #82): Nines' code mail, From "Nines <...>"
+    # over the bridge's relay unless NETNL_NINES_MAIL_FROM names another
+    # address. Only when Nines is configured; without it a "nines" mail
+    # (there is none) would go out as netnl.
+    senders: dict[str, Sender] = {}
+    for bz in (settings.bazibo, getattr(settings, "nines", None)):
+        if bz is not None:
+            senders[bz.product] = _identity(bz)
+    if not senders:
+        return main
+
     def _route(mail: Mail) -> None:
-        (bazibo if mail.product == "bazibo" else main)(mail)
+        senders.get(mail.product, main)(mail)
 
     return _route
