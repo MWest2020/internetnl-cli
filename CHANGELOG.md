@@ -82,6 +82,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Store claim: "we cannot ask the store about this app" (Play 404 `applicationNotFound`,
+  401/403 permission errors, 404 `productNotFound`; Apple 401/403, app or account not found) is
+  502 `store`, no longer 402 `not-paid`; only answers about the purchase token itself are 402.
+  `netnl-admin bazibo store-voided` warns and skips a package the service account has no access
+  to (exit 0 when every reachable package was swept) instead of failing the nightly CronJob.
+
 - Every mail carries a `Date` (UTC) and a `Message-ID` whose domain is
   that of its From address: bazibo.nl for the Bazibo code mail on its own
   relay, westerweel.work for the bridge's mails. Neither header was set,

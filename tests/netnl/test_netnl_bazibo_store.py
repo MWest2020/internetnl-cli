@@ -119,6 +119,8 @@ class FakeStores:
         self.apple_sandbox: dict[str, tuple[int, dict | None]] = {}
         self.token_status = 200
         self.voided_fail: set[str] = set()
+        # package -> (status, raw body) for every Play call about that package
+        self.play_package_error: dict[str, tuple[int, bytes]] = {}
         self.calls: list[tuple[str, str]] = []
 
     def __call__(self, method, url, headers, body):
@@ -129,19 +131,23 @@ class FakeStores:
         if url.startswith(store_verify.PLAY_API):
             assert headers["Authorization"] == "Bearer ya29.test"
             path = urllib.parse.urlsplit(url).path
+            package = path.split("/applications/")[1].split("/")[0]
+            if package in self.play_package_error:
+                return self.play_package_error[package]
             if "/voidedpurchases" in path:
-                package = path.split("/applications/")[1].split("/")[0]
                 if package in self.voided_fail:
                     return 404, b"{}"
                 return 200, json.dumps({"voidedPurchases": self.voided.get(package, [])}).encode()
             token = urllib.parse.unquote(path.rsplit("/tokens/", 1)[1])
             status, reply = self.purchases.get(token, (404, {}))
-            return status, json.dumps(reply).encode()
+            return status, reply if isinstance(reply, bytes) else json.dumps(reply).encode()
         for base, table in ((store_verify.APPLE_API, self.apple), (store_verify.APPLE_API_SANDBOX, self.apple_sandbox)):
             if url.startswith(base + "/inApps/v1/transactions/"):
                 assert headers["Authorization"].startswith("Bearer ")
                 tid = url.rsplit("/", 1)[1]
                 status, info = table.get(tid, (404, None))
+                if isinstance(info, bytes):  # a raw (error) body
+                    return status, info
                 body = {"signedTransactionInfo": self.pki.jws(info)} if info is not None else {}
                 return status, json.dumps(body).encode()
         raise AssertionError(f"unexpected fetch {method} {url}")
@@ -836,3 +842,220 @@ def test_apple_notifications_are_rate_limited(sc, pki):
     client, _ = sc
     codes = [client.post(bazibo_store.APPLE_NOTIFY_PATH, content=b"{}").status_code for _ in range(61)]
     assert codes[:60] == [400] * 60 and codes[60] == 429
+
+
+# --- "we cannot ask the store" is 502 store, never 402 not-paid (17 Dec 2026) ----------------------
+
+
+def google_error(code, reason=None, message="x", status=None):
+    err = {"code": code, "message": message}
+    if reason:
+        err["errors"] = [{"message": message, "domain": "global", "reason": reason}]
+    if status:
+        err["status"] = status
+    return json.dumps({"error": err}).encode()
+
+
+APP_NOT_FOUND = google_error(404, "applicationNotFound", "No application was found for the given package name.")
+
+
+@pytest.mark.parametrize("status,body,want", [
+    # About our access to the app or Google itself: 502 store.
+    (404, APP_NOT_FOUND, (502, "store")),
+    (401, google_error(401, "permissionDenied", "The current user has insufficient permissions"), (502, "store")),
+    (403, google_error(403, "projectNotLinked"), (502, "store")),
+    (403, google_error(403, "forbidden"), (502, "store")),
+    (403, b"", (502, "store")),
+    (400, google_error(400, None, status="PERMISSION_DENIED"), (502, "store")),
+    (403, google_error(403, "userRateLimitExceeded"), (502, "store")),
+    (429, google_error(429, "rateLimitExceeded"), (502, "store")),
+    (503, b"", (502, "store")),
+    (404, google_error(404, "productNotFound"), (502, "store")),   # our config, not the buyer's token
+    # About the purchase token: 402 not-paid.
+    (400, google_error(400, "invalid", "Invalid Value"), (402, "not-paid")),
+    (404, google_error(404, "notFound", "The purchase token was not found."), (402, "not-paid")),
+    (410, google_error(410, "purchaseTokenNoLongerValid"), (402, "not-paid")),
+    (404, b"{}", (402, "not-paid")),
+    (400, b"not json", (402, "not-paid")),
+    (400, b"[]", (402, "not-paid")),
+    (400, b"null", (402, "not-paid")),
+    (400, b'{"error": "invalid_grant"}', (402, "not-paid")),
+    # google.rpc.ErrorInfo in error.details, and the newer status field.
+    (403, json.dumps({"error": {"code": 403, "status": "PERMISSION_DENIED",
+                                "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                             "reason": "SERVICE_DISABLED"}]}}).encode(), (502, "store")),
+    (403, json.dumps({"error": {"code": 403, "status": "RESOURCE_EXHAUSTED",
+                                "details": [{"reason": "QUOTA_EXCEEDED"}]}}).encode(), (502, "store")),
+])
+def test_play_errors_about_us_are_store_and_about_the_token_not_paid(sc, stores, status, body, want):
+    client, app = sc
+    stores.purchases[TOKEN] = (status, body)
+    r = play_claim(client)
+    assert (r.status_code, r.json()) == (want[0], {"error": want[1]})
+    assert _conn(app).execute("SELECT COUNT(*) AS n FROM bazibo_issuance").fetchone()["n"] == 0
+
+
+def test_play_app_without_access_is_502_while_the_other_app_still_answers(sc, stores):
+    client, _ = sc
+    stores.play_package_error["work.westerweel.zirabo"] = (404, APP_NOT_FOUND)
+    r = play_claim(client, "bogus-token-" + "z" * 40, package="work.westerweel.zirabo", product="full_unlock")
+    assert (r.status_code, r.json()) == (502, {"error": "store"})
+    r = play_claim(client, "bogus-token-" + "b" * 40)
+    assert (r.status_code, r.json()) == (402, {"error": "not-paid"})
+
+
+def test_play_check_raises_no_access_naming_the_package():
+    def fetch(method, url, headers, body):
+        if url == store_verify.GOOGLE_TOKEN_URI:
+            return 200, json.dumps({"access_token": "ya29.test", "expires_in": 3600}).encode()
+        return 404, APP_NOT_FOUND
+    auth = store_verify.GoogleAuth(_service_account(), fetch)
+    with pytest.raises(store_verify.StoreNoAccess) as exc:
+        store_verify.play_check(auth, fetch, package="work.westerweel.zirabo", product="unlock_all",
+                                purchase_token=TOKEN)
+    assert exc.value.package == "work.westerweel.zirabo" and "applicationNotFound" in str(exc.value)
+    assert TOKEN not in str(exc.value)
+
+
+def apple_error(code):
+    return json.dumps({"errorCode": code, "errorMessage": "x"}).encode()
+
+
+@pytest.mark.parametrize("status,body,want", [
+    (401, b"", (502, "store")),                          # our key refused
+    (403, b"", (502, "store")),
+    (404, apple_error(4040003), (502, "store")),         # AppNotFoundError
+    (404, apple_error(4040001), (502, "store")),         # AccountNotFoundError
+    (404, apple_error(4040004), (502, "store")),         # AppNotFoundRetryableError: later
+    (400, apple_error(4000002), (502, "store")),         # InvalidAppIdentifierError
+    (429, apple_error(4290000), (502, "store")),
+    (500, b"", (502, "store")),
+    (404, apple_error(4040010), (402, "not-paid")),      # TransactionIdNotFoundError
+    (404, apple_error(4040005), (402, "not-paid")),      # OriginalTransactionIdNotFoundError
+    (404, b"", (402, "not-paid")),
+    (400, apple_error(4000006), (402, "not-paid")),      # InvalidTransactionIdError
+    (400, apple_error(4000008), (402, "not-paid")),      # InvalidOriginalTransactionIdError
+    (400, apple_error(4000000), (502, "store")),         # GeneralBadRequestError: not about the id
+])
+def test_apple_errors_about_us_are_store_and_about_the_transaction_not_paid(sc, stores, status, body, want):
+    client, _ = sc
+    stores.apple["2000000123456789"] = (status, body)
+    r = apple_claim(client)
+    assert (r.status_code, r.json()) == (want[0], {"error": want[1]})
+
+
+def test_apple_app_unknown_in_production_still_tries_the_sandbox(store_env, fake_opener, clock, recording_sender, stores, pki):
+    client, _ = _client(dict(store_env, NETNL_BAZIBO_APPLE_ALLOW_SANDBOX="1"), fake_opener, clock,
+                        recording_sender, stores, pki)
+    stores.apple["2000000123456789"] = (404, apple_error(4040003))
+    stores.apple_sandbox["2000000123456789"] = (200, apple_txn(env="Sandbox"))
+    assert apple_claim(client).status_code == 200
+    # Neither environment knows the app: still "we cannot ask".
+    stores.apple["2000000999999999"] = (404, apple_error(4040003))
+    stores.apple_sandbox["2000000999999999"] = (404, apple_error(4040003))
+    assert apple_claim(client, "2000000999999999").json() == {"error": "store"}
+    # Production knows the app but not the id, the sandbox does not know the app: not paid.
+    stores.apple["2000000888888888"] = (404, apple_error(4040010))
+    stores.apple_sandbox["2000000888888888"] = (404, apple_error(4040003))
+    assert apple_claim(client, "2000000888888888").json() == {"error": "not-paid"}
+
+
+@pytest.mark.parametrize("body", [
+    (404, APP_NOT_FOUND),
+    (401, google_error(401, "permissionDenied", "The current user has insufficient permissions")),
+    (403, google_error(403, "projectNotLinked")),
+])
+def test_store_voided_warns_and_exits_0_for_a_package_without_access(sc, stores, store_env, body):
+    client, app = sc
+    stores.play()
+    code = play_claim(client).json()["code"]
+    stores.voided["work.westerweel.bazibo"] = [{"orderId": ORDER}]
+    stores.play_package_error["work.westerweel.zirabo"] = body
+    out, err = io.StringIO(), io.StringIO()
+    assert admin.main(["bazibo", "store-voided"], env=store_env, stdout=out, stderr=err, store_fetch=stores) == 0
+    assert out.getvalue().strip() == "voided 1\trevoked now 1"
+    warning = err.getvalue()
+    assert warning.startswith("warning: no Play access for work.westerweel.zirabo")
+    assert "grant the service account access" in warning and "error" not in warning
+    assert store.bazibo_revocation(_conn(app), bazibo.verify(TEST_PUB, code).code_id_hex) is not None
+
+
+@pytest.mark.parametrize("body", [
+    (500, b""),
+    (403, google_error(403, "userRateLimitExceeded")),
+    (400, google_error(400, "invalid", "Invalid Value")),
+])
+def test_store_voided_still_fails_on_a_real_failure_of_a_reachable_package(sc, stores, store_env, body):
+    stores.voided["work.westerweel.bazibo"] = []
+    stores.play_package_error["work.westerweel.zirabo"] = body
+    err = io.StringIO()
+    assert admin.main(["bazibo", "store-voided"], env=store_env, stderr=err, store_fetch=stores) == 1
+    assert "could not be asked" in err.getvalue() and "work.westerweel.zirabo" in err.getvalue()
+
+
+def test_store_voided_fails_when_no_package_can_be_reached(sc, stores, store_env):
+    for package in ("work.westerweel.bazibo", "work.westerweel.zirabo"):
+        stores.play_package_error[package] = (401, google_error(401, "permissionDenied"))
+    err = io.StringIO()
+    assert admin.main(["bazibo", "store-voided"], env=store_env, stderr=err, store_fetch=stores) == 1
+    assert "no package could be reached" in err.getvalue()
+
+
+def _token_fetch(play):
+    def fetch(method, url, headers, body):
+        if url == store_verify.GOOGLE_TOKEN_URI:
+            return 200, json.dumps({"access_token": "ya29.test", "expires_in": 3600}).encode()
+        return play(url)
+    return fetch
+
+
+def test_apple_check_raises_no_access_naming_the_bundle(pki):
+    key = store_verify.AppleKey("ABC123DEFG", "issuer", _apple_p8().encode())
+    def fetch(method, url, headers, body):
+        return 404, apple_error(4040003)
+    with pytest.raises(store_verify.StoreNoAccess) as exc:
+        store_verify.apple_check(key, fetch, bundle="work.westerweel.zirabo", product="full_unlock",
+                                 transaction_id="2000000123456789", roots=pki.roots, now=NOW)
+    assert exc.value.package == "work.westerweel.zirabo" and "4040003" in str(exc.value)
+    assert "2000000123456789" not in str(exc.value)
+
+
+def test_voided_quota_or_status_errors_are_not_no_access():
+    for body in (
+        json.dumps({"error": {"code": 403, "details": [{"reason": "QUOTA_EXCEEDED"}]}}).encode(),
+        json.dumps({"error": {"code": 403, "status": "RESOURCE_EXHAUSTED"}}).encode(),
+    ):
+        fetch = _token_fetch(lambda url, body=body: (403, body))
+        auth = store_verify.GoogleAuth(_service_account(), fetch)
+        with pytest.raises(store_verify.StoreUnavailable) as exc:
+            store_verify.play_voided(auth, fetch, package="work.westerweel.bazibo", start_ms=0)
+        assert not isinstance(exc.value, store_verify.StoreNoAccess)
+
+
+def test_voided_permission_error_on_a_later_page_is_a_failure_not_no_access():
+    def play(url):
+        if "token=next" in url:
+            return 401, google_error(401, "permissionDenied")
+        return 200, json.dumps({"voidedPurchases": [{"orderId": "GPA.1"}],
+                                "tokenPagination": {"nextPageToken": "next"}}).encode()
+    fetch = _token_fetch(play)
+    auth = store_verify.GoogleAuth(_service_account(), fetch)
+    with pytest.raises(store_verify.StoreUnavailable) as exc:
+        store_verify.play_voided(auth, fetch, package="work.westerweel.bazibo", start_ms=0)
+    assert not isinstance(exc.value, store_verify.StoreNoAccess) and "permissionDenied" in str(exc.value)
+
+
+def test_store_voided_no_access_plus_a_real_failure_exits_1_and_sweeps_the_rest(sc, stores, store_env):
+    client, app = sc
+    stores.play()
+    code = play_claim(client).json()["code"]
+    stores.voided["work.westerweel.bazibo"] = [{"orderId": ORDER}]
+    stores.play_package_error["work.westerweel.zirabo"] = (404, APP_NOT_FOUND)
+    stores.play_package_error["work.westerweel.third"] = (500, b"")
+    env = dict(store_env, NETNL_BAZIBO_PLAY_PRODUCTS=(
+        "work.westerweel.bazibo:unlock_all:bazibo,work.westerweel.zirabo:full_unlock:zirabo,"
+        "work.westerweel.third:full_unlock:zirabo"))
+    err = io.StringIO()
+    assert admin.main(["bazibo", "store-voided"], env=env, stderr=err, store_fetch=stores) == 1
+    assert "work.westerweel.third" in err.getvalue()
+    assert store.bazibo_revocation(_conn(app), bazibo.verify(TEST_PUB, code).code_id_hex) is not None

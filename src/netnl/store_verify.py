@@ -54,6 +54,19 @@ class StoreUnavailable(Exception):
     credentials refused). The buyer is told to try later (502 `store`)."""
 
 
+class StoreNoAccess(StoreUnavailable):
+    """The store answered, but about us rather than the purchase: our
+    credentials have no access to that app (Play: no app by that package
+    name for our service account, permission denied, project not linked;
+    Apple: app or account unknown to our key, the key refused). Still 502
+    `store` for the buyer, never `not-paid`; the voided sweep skips such a
+    package with a warning instead of failing. `package` names the app."""
+
+    def __init__(self, detail: str, package: str = ""):
+        super().__init__(detail)
+        self.package = package
+
+
 def urllib_fetch(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, bytes]:
     """The real `Fetch`: only ever called with fixed https hosts below."""
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
@@ -184,14 +197,16 @@ def play_check(
         f"{urllib.parse.quote(product, safe='')}/tokens/{urllib.parse.quote(purchase_token, safe='')}"
     )
     status, raw = fetch("GET", url, {"Authorization": f"Bearer {auth.token()}"}, None)
-    if status in (400, 404, 410):
-        # An unknown or malformed purchase token (Google answers 400
-        # "Invalid Value" for a token that was never issued).
-        return Verdict("not-paid")
     if status != 200:
-        # 401/403: our service account lacks access; 5xx: Google. Either
-        # way not the buyer's fault, and nothing to answer them but later.
-        raise StoreUnavailable(f"play http {status}")
+        # Our service account lacks access to the app (404
+        # applicationNotFound, 401 permissionDenied, ...), the product is
+        # not one of the app's, or Google itself (429, 5xx): not the
+        # buyer's fault, and nothing to answer them but later.
+        _play_raise_unless_token_problem(status, raw, package, "play")
+        # What is left of 400/404/410 is about the purchase token itself:
+        # unknown, malformed (Google answers 400 "Invalid Value" for a
+        # token that was never issued) or no longer valid.
+        return Verdict("not-paid")
     try:
         purchase = json.loads(raw)
     except ValueError:
@@ -225,6 +240,71 @@ def play_check(
     return Verdict("paid", key, alt)
 
 
+# Reasons in a Google API error (`error.errors[].reason`,
+# `error.details[].reason`) that are about our access to the app, not
+# about the purchase token we asked for.
+_PLAY_NO_ACCESS_REASONS = frozenset({
+    "applicationNotFound", "permissionDenied", "forbidden", "insufficientPermissions",
+    "projectNotLinked", "accessNotConfigured", "unauthorized", "authError",
+    "SERVICE_DISABLED", "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "IAM_PERMISSION_DENIED",
+})
+_PLAY_NO_ACCESS_STATUSES = frozenset({"PERMISSION_DENIED", "UNAUTHENTICATED"})
+# Reasons that say "later", not "no access" (Google sends some as 403).
+_PLAY_LATER_REASONS = frozenset({
+    "rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded", "dailyLimitExceeded",
+    "RATE_LIMIT_EXCEEDED", "QUOTA_EXCEEDED", "backendError", "internalError",
+})
+_PLAY_LATER_STATUSES = frozenset({"RESOURCE_EXHAUSTED", "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED"})
+# Not the token's fault either: the product id (from our own config) is
+# not one of the app's products.
+_PLAY_CONFIG_REASONS = frozenset({"productNotFound", "inappProductNotFound"})
+
+
+def google_error(raw: bytes) -> tuple[frozenset[str], str]:
+    """The reasons and the status of a Google API error body (empty when
+    the body is not one). Reasons and statuses are fixed words, never a
+    token, so they may be logged."""
+    try:
+        err = json.loads(raw).get("error")
+    except (ValueError, AttributeError):
+        return frozenset(), ""
+    if not isinstance(err, dict):
+        return frozenset(), ""
+    reasons = set()
+    for key in ("errors", "details"):
+        items = err.get(key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("reason"), str) and item["reason"]:
+                    reasons.add(item["reason"][:64])
+    status = err.get("status")
+    return frozenset(reasons), status[:32] if isinstance(status, str) else ""
+
+
+def _play_raise_unless_token_problem(
+    status: int, raw: bytes, package: str, what: str, *, may_be_no_access: bool = True,
+) -> str:
+    """Raise for a non-200 Play answer, unless it is a 400/404/410 that
+    is about the purchase token (the caller's `not-paid`); then return
+    the detail for the log. `StoreNoAccess` when our service account
+    cannot reach the app at all (and `may_be_no_access`: not once an
+    earlier call proved it can)."""
+    reasons, gstatus = google_error(raw)
+    label = ",".join(sorted(reasons)) or gstatus or "-"
+    detail = f"{what} http {status} {label}"
+    if reasons & _PLAY_LATER_REASONS or gstatus in _PLAY_LATER_STATUSES or status == 429 or status >= 500:
+        raise StoreUnavailable(detail)
+    if reasons & _PLAY_NO_ACCESS_REASONS or gstatus in _PLAY_NO_ACCESS_STATUSES or status in (401, 403):
+        if not may_be_no_access:
+            raise StoreUnavailable(detail)
+        raise StoreNoAccess(detail, package)
+    if reasons & _PLAY_CONFIG_REASONS:
+        raise StoreUnavailable(detail)
+    if status not in (400, 404, 410):
+        raise StoreUnavailable(detail)
+    return detail
+
+
 def _ORDER_OK(order: str) -> bool:  # noqa: N802 - reads like a constant check
     return 0 < len(order) <= 64 and all(ch.isalnum() or ch in ".-_" for ch in order)
 
@@ -235,7 +315,7 @@ def play_voided(auth: GoogleAuth, fetch: Fetch, *, package: str, start_ms: int, 
     dicts (either may be missing)."""
     out: list[dict] = []
     page_token: str | None = None
-    for _ in range(max_pages):
+    for page in range(max_pages):
         query = {"startTime": str(start_ms), "maxResults": "1000"}
         if page_token:
             query["token"] = page_token
@@ -245,7 +325,12 @@ def play_voided(auth: GoogleAuth, fetch: Fetch, *, package: str, start_ms: int, 
         )
         status, raw = fetch("GET", url, {"Authorization": f"Bearer {auth.token()}"}, None)
         if status != 200:
-            raise StoreUnavailable(f"play voided http {status}")
+            # No purchase token here: every 4xx is about us. `StoreNoAccess`
+            # when the service account cannot reach the app at all (only
+            # on the first page: a later one proves it can).
+            raise StoreUnavailable(_play_raise_unless_token_problem(
+                status, raw, package, "play voided", may_be_no_access=page == 0,
+            ))
         try:
             reply = json.loads(raw)
         except ValueError:
@@ -441,16 +526,32 @@ def apple_check(
     when `allow_sandbox` and production does not know the id, as Apple
     advises for TestFlight and App Review)."""
     bases = [APPLE_API] + ([APPLE_API_SANDBOX] if allow_sandbox else [])
+    unknown_here = False  # an environment that knows the app said "no such transaction"
+    no_access = ""
     for base in bases:
         token = apple_api_token(key, bundle, int(now.timestamp()))
         url = f"{base}/inApps/v1/transactions/{urllib.parse.quote(transaction_id, safe='')}"
         status, raw = fetch("GET", url, {"Authorization": f"Bearer {token}"}, None)
+        code = apple_error_code(raw) if status != 200 else None
         if status == 404:
+            if code is None or code in _APPLE_TXN_NOT_FOUND:
+                unknown_here = True
+            elif code in _APPLE_NO_ACCESS:
+                no_access = f"apple http 404 {code}"
+            else:  # the "retryable" not-founds, and whatever Apple adds
+                raise StoreUnavailable(f"apple http 404 {code}")
             continue
         if status == 400:
-            return Verdict("not-paid")
+            if code in _APPLE_NO_ACCESS:
+                raise StoreNoAccess(f"apple http 400 {code}", bundle)
+            if code is None or code in _APPLE_BAD_TXN_ID:
+                return Verdict("not-paid")
+            raise StoreUnavailable(f"apple http 400 {code}")
+        if status in (401, 403):
+            # Our key was refused (revoked, wrong issuer, no access to the app).
+            raise StoreNoAccess(f"apple http {status} {code or '-'}", bundle)
         if status != 200:
-            raise StoreUnavailable(f"apple http {status}")
+            raise StoreUnavailable(f"apple http {status} {code or '-'}")
         try:
             signed = json.loads(raw).get("signedTransactionInfo")
         except (ValueError, AttributeError):
@@ -460,7 +561,26 @@ def apple_check(
         except BadSignedData:
             raise StoreUnavailable("apple reply signature") from None
         return apple_transaction_verdict(info, bundle=bundle, product=product, allow_sandbox=allow_sandbox)
-    return Verdict("not-paid")
+    if unknown_here or not no_access:
+        return Verdict("not-paid")
+    raise StoreNoAccess(no_access, bundle)
+
+
+# App Store Server API error codes (`errorCode` in the body of a 4xx).
+# The transaction id is not known in this environment: the buyer's answer.
+_APPLE_TXN_NOT_FOUND = frozenset({4040010, 4040005})  # TransactionIdNotFound, OriginalTransactionIdNotFound
+# A malformed id: InvalidTransactionIdError, InvalidOriginalTransactionIdError.
+_APPLE_BAD_TXN_ID = frozenset({4000006, 4000008})
+# About our key, not the transaction: AccountNotFound, AppNotFound, InvalidAppIdentifier.
+_APPLE_NO_ACCESS = frozenset({4040001, 4040003, 4000002})
+
+
+def apple_error_code(raw: bytes) -> int | None:
+    try:
+        code = json.loads(raw).get("errorCode")
+    except (ValueError, AttributeError):
+        return None
+    return code if isinstance(code, int) and not isinstance(code, bool) else None
 
 
 def utc(ts: float) -> datetime:
