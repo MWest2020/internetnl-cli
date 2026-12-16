@@ -235,7 +235,7 @@ def test_nines_and_bazibo_rate_limits_are_separate(bazibo_env, fake_opener, cloc
     bz = bazibo.mint(TEST_SEED, day=20437, code_id=b"\x02" * 10)
     r = client.post("/bazibo/activate", content=json.dumps({"code": bz, "device": device(1)}),
                     headers={"Origin": "https://bazibo.nl"})
-    assert r.json() == {"status": "ok"}
+    assert r.json() == {"status": "ok", "devices": 1, "limit": 10, "home": "bazibo"}
 
 
 # --- POST /webhooks/stripe/nines ---------------------------------------------

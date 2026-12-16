@@ -8,6 +8,26 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- One code for all our apps (Mark, 16 Dec 2026; docs/reference/bazibo-store-claim.md), a
+  preview behind switches: `POST /bazibo/store-claim` gives the buyer of a Google Play or App
+  Store purchase the same BZB1 code a web buyer gets, checked with the store server side
+  (Play `purchases.products.get`; App Store Server API with the signed answer checked against
+  the pinned Apple Root CA - G3), one code per order (asking again gives the same code), off
+  without `NETNL_BAZIBO_STORE_CLAIM=1` and per store without its key. Refunds revoke the code:
+  at claim time, `POST /bazibo/apple-notifications` (V2: `REFUND`, `REVOKE`, `REFUND_REVERSED`)
+  and `netnl-admin bazibo store-voided` (Play voided purchases, CronJob). A code has a home
+  app (`bazibo_issuance.home`; web and older codes: Bazibo) and counts devices per app: 10 in
+  its home app, 3 in each other app (`NETNL_BAZIBO_APP_LIMITS`, the app registry; the body's
+  optional `"app"`). Self-service `POST /bazibo/devices/forget` (all other devices, or this
+  one). Activation replies carry `devices`, `limit` and `home` (Bazibo only; Nines' replies are
+  unchanged). The five-language "10 in Bazibo, 3 in each other app" line in mail and claim page
+  with `NETNL_BAZIBO_MAIL_ALL_APPS=1`.
+
+### Changed
+
+- `NETNL_BAZIBO_AUTO_REVOKE_AT` defaults to 50 (was 100), counted as activations over all apps;
+  a device that returns after being forgotten counts once more.
+
 - Nines web unlock codes (MWest2020/nines #50 and #82; Mark, 15 Dec 2026), on
   the same issuer as Bazibo's, all under `NETNL_NINES_*` and off without
   `NETNL_NINES_SIGNING_KEY`: `POST /nines/activate` (5 devices per code, auto-

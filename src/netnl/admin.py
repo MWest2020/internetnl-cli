@@ -79,6 +79,11 @@ def _build_parser():
         help="mail NETNL_BAZIBO_ALERT_TO once per transaction whose code was not delivered "
              "within NETNL_BAZIBO_ALERT_AFTER_MINUTES (CronJob)",
     )
+    bz_sub.add_parser(
+        "store-voided",
+        help="revoke the codes of Google Play orders that were refunded or voided "
+             "in the last 30 days (CronJob; needs NETNL_BAZIBO_STORE_CLAIM=1 and the Play key)",
+    )
     forget = bz_sub.add_parser(
         "forget-devices",
         help="deletion request: delete the device rows of a code (or of one device); "
@@ -430,7 +435,24 @@ def _bazibo_forget_devices(conn, bz, args, now: datetime, stdout: IO[str], stder
     return 0
 
 
-def _bazibo(conn, settings, args, now: datetime, stdout: IO[str], stderr: IO[str]) -> int:
+def _bazibo_store_voided(settings, now: datetime, stdout: IO[str], stderr: IO[str], *, fetch=None) -> int:
+    """Exit 1 when Google cannot be asked, so a failing CronJob shows."""
+    from netnl import bazibo_store, store_verify
+
+    bz = settings.bazibo
+    if bz.store is None or bz.store.play_service_account is None:
+        print("error: NETNL_BAZIBO_STORE_CLAIM=1 and NETNL_BAZIBO_PLAY_SERVICE_ACCOUNT are needed", file=stderr)
+        return 1
+    try:
+        seen, revoked = bazibo_store.sweep_play_voided(settings, now, fetch or store_verify.urllib_fetch)
+    except store_verify.StoreUnavailable as exc:
+        print(f"error: Google Play could not be asked ({exc})", file=stderr)
+        return 1
+    print(f"voided {seen}\trevoked now {revoked}", file=stdout)
+    return 0
+
+
+def _bazibo(conn, settings, args, now: datetime, stdout: IO[str], stderr: IO[str], *, store_fetch=None) -> int:
     from netnl import bazibo
 
     bz = settings.bazibo
@@ -444,6 +466,8 @@ def _bazibo(conn, settings, args, now: datetime, stdout: IO[str], stderr: IO[str
         return _bazibo_watch(conn, settings, now, stdout, stderr)
     if args.bazibo_command == "forget-devices":
         return _bazibo_forget_devices(conn, bz, args, now, stdout, stderr)
+    if args.bazibo_command == "store-voided":
+        return _bazibo_store_voided(settings, now, stdout, stderr, fetch=store_fetch)
     if args.bazibo_command == "mint" and (args.mail or args.ref):
         return _bazibo_mint_mail(settings, args, now, stdout, stderr)
     if args.bazibo_command == "mint":
@@ -486,6 +510,14 @@ def _bazibo(conn, settings, args, now: datetime, stdout: IO[str], stderr: IO[str
     revoked = store.bazibo_revocation(conn, args.code_id)
     state = f"revoked ({revoked['reason']}, {revoked['revoked_at']})" if revoked else "active"
     print(f"devices {devices}\tlimit {bz.device_limit}\t{state}", file=stdout)
+    # Per app (Mark, 16 Dec 2026: 10 per app), and every activation so far
+    # (the auto-revoke counts those).
+    home = store.code_home(conn, args.code_id) or bz.apps[0]
+    per_app = f"home {home}\t" + "\t".join(
+        f"{app} {store.count_app_devices(conn, args.code_id, app)}/{bz.limit_for(app, home)}" for app in bz.apps
+    )
+    print(f"{per_app}\tactivations {store.total_activations(conn, args.code_id)}"
+          f"\tauto-revoke at {bz.auto_revoke_at}", file=stdout)
     return 0
 
 
@@ -495,6 +527,7 @@ def main(
     stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
     env: Mapping[str, str] | None = None,
+    store_fetch=None,
 ) -> int:
     stdout = stdout if stdout is not None else sys.stdout
     stderr = stderr if stderr is not None else sys.stderr
@@ -525,7 +558,7 @@ def main(
     if args.command == "prune":
         return _prune(conn, settings, now, stdout)
     if args.command == "bazibo":
-        return _bazibo(conn, settings, args, now, stdout, stderr)
+        return _bazibo(conn, settings, args, now, stdout, stderr, store_fetch=store_fetch)
 
     return 1  # unreachable: argparse enforces valid subcommands
 

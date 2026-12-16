@@ -35,6 +35,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict, deque
+from dataclasses import dataclass
 from datetime import datetime
 
 from fastapi import FastAPI, Request
@@ -132,27 +133,51 @@ def _no_constants(_name):
     raise _Invalid()
 
 
-def parse_body(raw: bytes) -> tuple[str, bytes]:
-    """Exactly `{"code": str, "device": str}`: UTF-8 JSON object, no
-    duplicate keys, no extra keys, no NaN/Infinity. `device` is 128 bits
-    as 32 hex characters (a dashed UUID is accepted too). Returns the code
-    string and the 16 device bytes; raises `_Invalid` for anything else.
-    """
+# Which apps count devices for one product's codes: `BaziboSettings.apps`
+# (Mark, 16 Dec 2026: "één code voor al onze apps"; a code counts up to 10
+# devices in the app it was bought for, its home, and up to 3 in our other
+# app, `NETNL_BAZIBO_APP_LIMITS`). A Bazibo code also opens Zirabo; Nines
+# stays on its own. The first app is the default for a body without `app`
+# (every client from before) and the home of a code without a recorded one.
+
+
+def load_json_object(raw: bytes) -> dict:
+    """A strict UTF-8 JSON object (no duplicate keys, no NaN/Infinity);
+    raises `_Invalid` for anything else."""
     try:
         payload = json.loads(
             raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constants
         )
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise _Invalid() from exc
-    if not isinstance(payload, dict) or set(payload) != {"code", "device"}:
+    if not isinstance(payload, dict):
+        raise _Invalid()
+    return payload
+
+
+def parse_body(raw: bytes, apps: tuple[str, ...] = ("bazibo",), extra: frozenset = frozenset()) -> tuple[str, bytes, str, dict]:
+    """`{"code": str, "device": str}` plus an optional `"app"` (one of the
+    product's `APPS`; the product's own app when absent) and the optional
+    keys in `extra` (returned as the last element, unchecked). UTF-8 JSON
+    object, no duplicate keys, no other keys, no NaN/Infinity. `device` is
+    128 bits as 32 hex characters (a dashed UUID is accepted too). Returns
+    the code string, the 16 device bytes, the app and the extra keys;
+    raises `_Invalid` for anything else.
+    """
+    payload = load_json_object(raw)
+    keys = set(payload)
+    if not {"code", "device"} <= keys or not keys <= {"code", "device", "app"} | extra:
         raise _Invalid()
     code, device = payload["code"], payload["device"]
     if not isinstance(code, str) or not isinstance(device, str):
         raise _Invalid()
+    app = payload.get("app", apps[0])
+    if not isinstance(app, str) or app not in apps:
+        raise _Invalid()
     raw = parse_device(device)
     if raw is None:
         raise _Invalid()
-    return code, raw
+    return code, raw, app, {k: payload[k] for k in extra if k in payload}
 
 
 def parse_device(device: str) -> bytes | None:
@@ -172,58 +197,167 @@ def device_hash(salt: bytes, device: bytes) -> str:
 # --- the counting step ----------------------------------------------------
 
 
-def record_activation(
-    conn: sqlite3.Connection, bz: BaziboSettings, code_id: str, device: bytes, now: datetime
-) -> str:
-    """One `BEGIN IMMEDIATE` step. Returns `"ok"`, `"limit"` or `"revoked"`.
-    The product (`bz.product`) picks the tables and the event names."""
-    assert bz.device_salt is not None
+@dataclass(frozen=True)
+class Outcome:
+    """`status`: `ok`, `limit`, `revoked` (or, for a forget, `unknown`).
+    `devices`: the devices this code counts in this app, at most `limit`
+    (what a parent reads as "N of 10"), the limit of this code in this app
+    (its home app's, or our other apps'); `home`: the code's home app;
+    `forgotten`: rows a forget marked."""
+
+    status: str
+    devices: int = 0
+    forgotten: int = 0
+    limit: int = 0
+    home: str = ""
+
+
+def _count_device(
+    conn: sqlite3.Connection, bz: BaziboSettings, code_id: str, hashed: str, app: str, now: datetime
+) -> "tuple[str, int | None]":
+    """Inside an open transaction: count this device for this code in this
+    app (insert, touch, or bring back a forgotten one). Returns
+    (`"ok"` | `"revoked"`, the row id) — `"revoked"` when this activation
+    crossed `auto_revoke_at` (the code is then revoked, in this step)."""
     product = bz.product
     today = now.date().isoformat()
+    row = store.find_app_device(conn, code_id, hashed, product)
+    if row is not None and row["forgotten_on"] is None:
+        if row["last_seen"] != today:
+            store.touch_bazibo_device(conn, row["id"], today, product)
+        return "ok", row["id"]
+    before = store.total_activations(conn, code_id, product)
+    if row is not None:
+        store.return_app_device(conn, row["id"], today, product)
+        row_id = row["id"]
+    else:
+        row_id = store.insert_app_device(conn, code_id, hashed, today, app, product)
+    # Exactly at the crossing, not `>=`: a code an operator has unrevoked
+    # (`netnl-admin bazibo unrevoke`) stays unrevoked; new devices beyond
+    # the limit still get 409. Every activation adds exactly one.
+    if before + 1 == bz.auto_revoke_at:
+        at = store.utcnow_iso(lambda: now)
+        store.revoke_bazibo_code(conn, code_id, reason="auto", at=at, product=product)
+        store.record_audit(
+            conn, at=at, credential=None, event=f"{product}-auto-revoke", detail=f"code_id={code_id}",
+        )
+        _logger.warning("event=%s-auto-revoked code_id=%s activations=%d", product, code_id, before + 1)
+        return "revoked", row_id
+    return "ok", row_id
+
+
+def _row_app(conn: sqlite3.Connection, row_id: int, product: str) -> str:
+    row = conn.execute(f"SELECT app FROM {store._tbl(product, 'device')} WHERE id = ?", (row_id,)).fetchone()
+    return row["app"]
+
+
+def record_activation(
+    conn: sqlite3.Connection, bz: BaziboSettings, code_id: str, device: bytes, now: datetime,
+    app: str | None = None,
+) -> Outcome:
+    """One `BEGIN IMMEDIATE` step. The product (`bz.product`) picks the
+    tables and the event names; `app` the app whose devices this one joins
+    (the product's own when not given). A device that is already known
+    stays in the app it first came in through."""
+    assert bz.device_salt is not None
+    product = bz.product
+    app = app or bz.apps[0]
     hashed = device_hash(bz.device_salt, device)
 
     conn.execute("BEGIN IMMEDIATE")
     try:
         if store.bazibo_revocation(conn, code_id, product) is not None:
             conn.execute("COMMIT")
-            return "revoked"
-
-        row = store.find_bazibo_device(conn, code_id, hashed, product)
-        if row is not None:
-            if row["last_seen"] != today:
-                store.touch_bazibo_device(conn, row["id"], today, product)
-            rank = store.bazibo_device_rank(conn, code_id, row["id"], product)
-        else:
-            seen = store.count_bazibo_devices(conn, code_id, product)
-            store.insert_bazibo_device(conn, code_id, hashed, today, product)
-            # Exactly at the crossing, not `>=`: a code an operator has
-            # unrevoked (`netnl-admin bazibo unrevoke`) stays unrevoked; new
-            # devices beyond the limit still get 409.
-            if seen + 1 == bz.auto_revoke_at:
-                store.revoke_bazibo_code(
-                    conn, code_id, reason="auto", at=store.utcnow_iso(lambda: now), product=product
-                )
-                store.record_audit(
-                    conn, at=store.utcnow_iso(lambda: now), credential=None,
-                    event=f"{product}-auto-revoke", detail=f"code_id={code_id}",
-                )
-                conn.execute("COMMIT")
-                _logger.warning("event=%s-auto-revoked code_id=%s devices=%d", product, code_id, seen + 1)
-                return "revoked"
-            rank = seen + 1
-            if rank == bz.device_limit + 1:
-                _logger.warning("event=%s-device-limit code_id=%s", product, code_id)
+            return Outcome("revoked")
+        status, row_id = _count_device(conn, bz, code_id, hashed, app, now)
+        if status == "revoked":
+            conn.execute("COMMIT")
+            return Outcome("revoked")
+        app = _row_app(conn, row_id, product)
+        home = store.code_home(conn, code_id, product) or bz.apps[0]
+        limit = bz.limit_for(app, home)
+        rank = store.app_device_rank(conn, code_id, app, row_id, product)
+        devices = min(store.count_app_devices(conn, code_id, app, product), limit)
+        if rank == limit + 1:
+            _logger.warning("event=%s-device-limit code_id=%s app=%s", product, code_id, app)
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
         raise
-    return "ok" if rank <= bz.device_limit else "limit"
+    return Outcome("ok" if rank <= limit else "limit", devices, 0, limit, home)
 
 
-def _activate_blocking(settings: Settings, bz: BaziboSettings, code_id: str, device: bytes, now: datetime) -> str:
+def record_forget(
+    conn: sqlite3.Connection, bz: BaziboSettings, code_id: str, device: bytes, now: datetime,
+    app: str, scope: str,
+) -> Outcome:
+    """Self-service "forget devices" (Mark, 16 Dec 2026: "Je kunt oude
+    apparaten zelf weghalen"), one `BEGIN IMMEDIATE` step.
+
+    `others`: every other device of this code in this app stops counting;
+    this device counts (it is activated first if it was not, which may
+    cross the auto-revoke). `this`: only this device stops counting
+    (`unknown` if it does not count in this app). Forgetting frees a place
+    in the app's ten; it never lowers the activations that lead to the
+    auto-revoke, so forgetting and coming back cannot share a code without
+    end."""
+    assert bz.device_salt is not None
+    product = bz.product
+    hashed = device_hash(bz.device_salt, device)
+    today = now.date().isoformat()
+    at = store.utcnow_iso(lambda: now)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if store.bazibo_revocation(conn, code_id, product) is not None:
+            conn.execute("COMMIT")
+            return Outcome("revoked")
+        home = store.code_home(conn, code_id, product) or bz.apps[0]
+        if scope == "this":
+            row = store.find_app_device(conn, code_id, hashed, product)
+            if row is None or row["forgotten_on"] is not None or row["app"] != app:
+                conn.execute("COMMIT")
+                limit = bz.limit_for(app, home)
+                devices = min(store.count_app_devices(conn, code_id, app, product), limit)
+                return Outcome("unknown", devices, 0, limit, home)
+            n = store.forget_app_devices(conn, code_id, app, today, only_id=row["id"], product=product)
+        else:
+            status, row_id = _count_device(conn, bz, code_id, hashed, app, now)
+            if status == "revoked":
+                conn.execute("COMMIT")
+                return Outcome("revoked")
+            # The device keeps the app it first came in through.
+            app = _row_app(conn, row_id, product)
+            n = store.forget_app_devices(conn, code_id, app, today, except_id=row_id, product=product)
+        store.record_audit(
+            conn, at=at, credential=None, event=f"{product}-forget",
+            detail=f"code_id={code_id} app={app} scope={scope} n={n}",
+        )
+        limit = bz.limit_for(app, home)
+        devices = min(store.count_app_devices(conn, code_id, app, product), limit)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return Outcome("ok", devices, n, limit, home)
+
+
+def _activate_blocking(
+    settings: Settings, bz: BaziboSettings, code_id: str, device: bytes, now: datetime, app: str
+) -> Outcome:
     conn = store.connect(settings.db)
     try:
-        return record_activation(conn, bz, code_id, device, now)
+        return record_activation(conn, bz, code_id, device, now, app)
+    finally:
+        conn.close()
+
+
+def _forget_blocking(
+    settings: Settings, bz: BaziboSettings, code_id: str, device: bytes, now: datetime, app: str, scope: str
+) -> Outcome:
+    conn = store.connect(settings.db)
+    try:
+        return record_forget(conn, bz, code_id, device, now, app, scope)
     finally:
         conn.close()
 
@@ -254,8 +388,40 @@ def response_headers(request: Request, settings: Settings) -> dict[str, str]:
 def register_routes(app: FastAPI, settings: Settings) -> None:
     if settings.bazibo is not None:
         _register(app, settings, settings.bazibo, PATH, revoked_status=403)
+        _register_forget(app, settings, settings.bazibo, FORGET_PATH, revoked_status=403)
     if settings.nines is not None:
         _register(app, settings, settings.nines, NINES_PATH, revoked_status=410)
+
+
+def preflight(path: str, allowed_origins: tuple[str, ...], app: FastAPI) -> None:
+    """`OPTIONS` for a browser's CORS preflight of a JSON POST."""
+
+    @app.options(path)
+    def _preflight(request: Request) -> Response:
+        response = Response(status_code=204)
+        if request.headers.get("origin") in allowed_origins:
+            response.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "content-type"
+            response.headers["Access-Control-Max-Age"] = "600"
+        return response
+
+
+async def read_body(request: Request, limit: int = _MAX_BODY_BYTES) -> bytes | None:
+    """The body, or `None` once it is longer than `limit`."""
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > limit:
+            return None
+    return bytes(body)
+
+
+def _counts(bz: BaziboSettings, outcome: Outcome) -> dict:
+    """"N of 10" for the apps' text. Bazibo's (and Zirabo's) replies only:
+    Nines' stay exactly as its client knows them."""
+    if bz.product != "bazibo":
+        return {}
+    return {"devices": outcome.devices, "limit": outcome.limit, "home": outcome.home}
 
 
 def _register(app: FastAPI, settings: Settings, bz: BaziboSettings, path: str, *, revoked_status: int) -> None:
@@ -263,15 +429,7 @@ def _register(app: FastAPI, settings: Settings, bz: BaziboSettings, path: str, *
     # Bazibo's buckets are keyed on the IP alone, as before; another
     # product's carry its name, so the two never share a minute's budget.
     bucket = "" if bz.product == "bazibo" else bz.product + ":"
-
-    @app.options(path)
-    def activate_preflight(request: Request) -> Response:
-        response = Response(status_code=204)
-        if request.headers.get("origin") in bz.allowed_origins:
-            response.headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-            response.headers["Access-Control-Allow-Headers"] = "content-type"
-            response.headers["Access-Control-Max-Age"] = "600"
-        return response
+    preflight(path, bz.allowed_origins, app)
 
     @app.post(path)
     async def activate(request: Request) -> Response:
@@ -285,13 +443,11 @@ def _register(app: FastAPI, settings: Settings, bz: BaziboSettings, path: str, *
         if not _allow(key, bz.activate_per_minute, time.monotonic()):
             return _error(429, "rate", {"Retry-After": "60"})
 
-        body = bytearray()
-        async for chunk in request.stream():
-            body.extend(chunk)
-            if len(body) > _MAX_BODY_BYTES:
-                return _error(400, "invalid")
+        body = await read_body(request)
+        if body is None:
+            return _error(400, "invalid")
         try:
-            code, device = parse_body(bytes(body))
+            code, device, which_app, _ = parse_body(body, bz.apps)
         except _Invalid:
             return _error(400, "invalid")
 
@@ -302,10 +458,56 @@ def _register(app: FastAPI, settings: Settings, bz: BaziboSettings, path: str, *
             return _error(400, "invalid")
 
         outcome = await run_in_threadpool(
-            _activate_blocking, settings, bz, verified.code_id_hex, device, request.app.state.now()
+            _activate_blocking, settings, bz, verified.code_id_hex, device, request.app.state.now(), which_app
         )
-        if outcome == "ok":
-            return _reply(200, {"status": "ok"})
-        if outcome == "limit":
-            return _error(409, "limit")
+        if outcome.status == "ok":
+            return _reply(200, {"status": "ok", **_counts(bz, outcome)})
+        if outcome.status == "limit":
+            return _reply(409, {"error": "limit", **_counts(bz, outcome)})
+        return _error(revoked_status, "revoked")
+
+
+FORGET_PATH = "/bazibo/devices/forget"
+_SCOPES = ("others", "this")
+
+
+def _register_forget(app: FastAPI, settings: Settings, bz: BaziboSettings, path: str, *, revoked_status: int) -> None:
+    """`POST /bazibo/devices/forget`: `{"code", "device", "app"?, "scope"?}`
+    (scope `others`, the default, or `this`). The same checks in the same
+    order as the activation (origin, off, rate, strict body, signature),
+    with its own per-IP bucket."""
+    fmt = bazibo.FORMATS[bz.product]
+    preflight(path, bz.allowed_origins, app)
+
+    @app.post(path)
+    async def forget(request: Request) -> Response:
+        origin = request.headers.get("origin")
+        if origin is not None and origin not in bz.allowed_origins:
+            return _error(403, "origin")
+        if not bz.enabled:
+            return _error(503, "off")
+        key = "forget:" + bz.product + ":" + _client_ip_key(request, bz.client_ip_header)
+        if not _allow(key, bz.activate_per_minute, time.monotonic()):
+            return _error(429, "rate", {"Retry-After": "60"})
+        body = await read_body(request)
+        if body is None:
+            return _error(400, "invalid")
+        try:
+            code, device, which_app, extra = parse_body(body, bz.apps, frozenset({"scope"}))
+        except _Invalid:
+            return _error(400, "invalid")
+        scope = extra.get("scope", "others")
+        if scope not in _SCOPES:
+            return _error(400, "invalid")
+        verified = bazibo.verify(bz.public_key, code, fmt)
+        if verified is None:
+            return _error(400, "invalid")
+        outcome = await run_in_threadpool(
+            _forget_blocking, settings, bz, verified.code_id_hex, device, request.app.state.now(),
+            which_app, scope,
+        )
+        if outcome.status == "ok":
+            return _reply(200, {"status": "ok", "forgotten": outcome.forgotten, **_counts(bz, outcome)})
+        if outcome.status == "unknown":
+            return _reply(404, {"error": "unknown", **_counts(bz, outcome)})
         return _error(revoked_status, "revoked")

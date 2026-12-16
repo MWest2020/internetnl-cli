@@ -1,0 +1,457 @@
+"""Checking a store purchase with the store itself, for `POST
+/bazibo/store-claim` (`netnl.bazibo_store`; Mark, 16 Dec 2026: "Straks moet
+een aankoop overal onze apps kunnen vrijgeven").
+
+Google Play: `purchases.products.get` of the Android Publisher API, with an
+OAuth token for a service account that has read access to the app's
+orders (`NETNL_BAZIBO_PLAY_SERVICE_ACCOUNT`); refunds come from
+`purchases.voidedpurchases.list` (`netnl-admin bazibo store-voided`).
+
+Apple: `GET /inApps/v1/transactions/{id}` of the App Store Server API with
+an In-App Purchase key (`NETNL_BAZIBO_APPLE_*`), whose answer is a JWS
+signed by Apple. Every JWS (that answer, and the App Store Server
+Notifications V2 `signedPayload`) is checked here offline: ES256 over the
+leaf certificate of its `x5c` chain, the chain up to the pinned Apple Root
+CA - G3, and Apple's two marker extensions on leaf and intermediate (the
+same checks as Apple's own app-store-server-library, without OCSP).
+
+Pure functions plus one injectable `Fetch` (method, url, headers, body) ->
+(status, body), so the tests never reach Google or Apple. Nothing here logs
+a token, a key or a purchase token.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Callable
+
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import (
+    decode_dss_signature,
+    encode_dss_signature,
+)
+
+Fetch = Callable[[str, str, dict, "bytes | None"], "tuple[int, bytes]"]
+
+TIMEOUT_SECONDS = 10
+_MAX_REPLY = 1_000_000
+
+
+class StoreUnavailable(Exception):
+    """The store could not be asked (network, timeout, 5xx, our own
+    credentials refused). The buyer is told to try later (502 `store`)."""
+
+
+def urllib_fetch(method: str, url: str, headers: dict, body: bytes | None) -> tuple[int, bytes]:
+    """The real `Fetch`: only ever called with fixed https hosts below."""
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:  # noqa: S310 - fixed https hosts
+            return resp.status, resp.read(_MAX_REPLY)
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read(_MAX_REPLY)
+        except OSError:
+            raw = b""
+        return exc.code, raw
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        raise StoreUnavailable(type(exc).__name__) from None
+
+
+def b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+# --- the verdict ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """`status`: `paid`, `not-paid` (pending, cancelled, unknown token or
+    transaction), `refunded` (revoked by the store), `product` (another app
+    or product than the one asked about), `test` (a test purchase this
+    issuer is not set to accept). `key` is the idempotency key for a paid
+    one (`play:<orderId>` / `apple:<originalTransactionId>`); `alt_key`
+    another key the same purchase may be known by (a Play purchase token's
+    hash, for refunds of an order without an order id)."""
+
+    status: str
+    key: str = ""
+    alt_key: str = ""
+
+
+# --- Google Play --------------------------------------------------------------
+
+PLAY_SCOPE = "https://www.googleapis.com/auth/androidpublisher"
+PLAY_API = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications"
+GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+
+
+def play_token_key(purchase_token: str) -> str:
+    """The key of a Play purchase that has no order id (a promo code):
+    a SHA-256 of the purchase token, never the token itself."""
+    digest = hashes.Hash(hashes.SHA256())
+    digest.update(purchase_token.encode("utf-8"))
+    return "play:tok:" + digest.finalize().hex()[:40]
+
+
+class GoogleAuth:
+    """An OAuth access token for a service account (JWT bearer grant),
+    cached until a minute before it expires. Thread-safe."""
+
+    def __init__(self, service_account: dict, fetch: Fetch, clock: Callable[[], float] = time.time):
+        self._sa = service_account
+        self._fetch = fetch
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._token: str | None = None
+        self._expires = 0.0
+
+    def _assertion(self, now: int) -> str:
+        header = {"alg": "RS256", "typ": "JWT"}
+        if self._sa.get("private_key_id"):
+            header["kid"] = self._sa["private_key_id"]
+        claims = {
+            "iss": self._sa["client_email"],
+            "scope": PLAY_SCOPE,
+            "aud": self._sa.get("token_uri") or GOOGLE_TOKEN_URI,
+            "iat": now,
+            "exp": now + 3600,
+        }
+        signing_input = (
+            b64url(json.dumps(header, separators=(",", ":")).encode())
+            + "."
+            + b64url(json.dumps(claims, separators=(",", ":")).encode())
+        )
+        key = serialization.load_pem_private_key(self._sa["private_key"].encode(), password=None)
+        if not isinstance(key, rsa.RSAPrivateKey):
+            raise StoreUnavailable("service account key is not RSA")
+        sig = key.sign(signing_input.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+        return signing_input + "." + b64url(sig)
+
+    def token(self) -> str:
+        with self._lock:
+            now = self._clock()
+            if self._token is not None and now < self._expires - 60:
+                return self._token
+            body = urllib.parse.urlencode({
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": self._assertion(int(now)),
+            }).encode()
+            uri = self._sa.get("token_uri") or GOOGLE_TOKEN_URI
+            if not uri.startswith("https://"):
+                raise StoreUnavailable("token_uri is not https")
+            status, raw = self._fetch(
+                "POST", uri, {"Content-Type": "application/x-www-form-urlencoded"}, body
+            )
+            if status != 200:
+                raise StoreUnavailable(f"google token http {status}")
+            try:
+                reply = json.loads(raw)
+                token = reply["access_token"]
+                expires_in = int(reply.get("expires_in", 3600))
+            except (ValueError, KeyError, TypeError):
+                raise StoreUnavailable("google token reply") from None
+            if not isinstance(token, str) or not token:
+                raise StoreUnavailable("google token reply")
+            self._token, self._expires = token, now + expires_in
+            return token
+
+
+def play_check(
+    auth: GoogleAuth, fetch: Fetch, *, package: str, product: str, purchase_token: str,
+    allow_test: bool = False,
+) -> Verdict:
+    """`purchases.products.get` for one in-app product purchase."""
+    url = (
+        f"{PLAY_API}/{urllib.parse.quote(package, safe='')}/purchases/products/"
+        f"{urllib.parse.quote(product, safe='')}/tokens/{urllib.parse.quote(purchase_token, safe='')}"
+    )
+    status, raw = fetch("GET", url, {"Authorization": f"Bearer {auth.token()}"}, None)
+    if status in (400, 404, 410):
+        # An unknown or malformed purchase token (Google answers 400
+        # "Invalid Value" for a token that was never issued).
+        return Verdict("not-paid")
+    if status != 200:
+        # 401/403: our service account lacks access; 5xx: Google. Either
+        # way not the buyer's fault, and nothing to answer them but later.
+        raise StoreUnavailable(f"play http {status}")
+    try:
+        purchase = json.loads(raw)
+    except ValueError:
+        raise StoreUnavailable("play reply") from None
+    if not isinstance(purchase, dict):
+        raise StoreUnavailable("play reply")
+    alt = play_token_key(purchase_token)
+    order = purchase.get("orderId")
+    key = f"play:{order}" if isinstance(order, str) and _ORDER_OK(order) else alt
+    # A product id in the reply (newer replies carry it) must be the one asked.
+    got_product = purchase.get("productId")
+    if got_product is not None and got_product != product:
+        return Verdict("product")
+    state = purchase.get("purchaseState")
+    if state == 1:
+        return Verdict("refunded", key, alt)
+    if state != 0:
+        return Verdict("not-paid")
+    # purchaseType: absent for a normal purchase; 0 test (license testers),
+    # 1 promo code, 2 rewarded. A promo code is a gift of ours, so it counts.
+    ptype = purchase.get("purchaseType")
+    if ptype == 0 and not allow_test:
+        return Verdict("test")
+    if ptype == 2:
+        return Verdict("not-paid")
+    return Verdict("paid", key, alt)
+
+
+def _ORDER_OK(order: str) -> bool:  # noqa: N802 - reads like a constant check
+    return 0 < len(order) <= 64 and all(ch.isalnum() or ch in ".-_" for ch in order)
+
+
+def play_voided(auth: GoogleAuth, fetch: Fetch, *, package: str, start_ms: int, max_pages: int = 20) -> list[dict]:
+    """`purchases.voidedpurchases.list` since `start_ms` (Google keeps 30
+    days): every voided one-time purchase, as `{"orderId", "purchaseToken"}`
+    dicts (either may be missing)."""
+    out: list[dict] = []
+    page_token: str | None = None
+    for _ in range(max_pages):
+        query = {"startTime": str(start_ms), "maxResults": "1000"}
+        if page_token:
+            query["token"] = page_token
+        url = (
+            f"{PLAY_API}/{urllib.parse.quote(package, safe='')}/purchases/voidedpurchases?"
+            + urllib.parse.urlencode(query)
+        )
+        status, raw = fetch("GET", url, {"Authorization": f"Bearer {auth.token()}"}, None)
+        if status != 200:
+            raise StoreUnavailable(f"play voided http {status}")
+        try:
+            reply = json.loads(raw)
+        except ValueError:
+            raise StoreUnavailable("play voided reply") from None
+        for item in reply.get("voidedPurchases") or []:
+            if isinstance(item, dict):
+                out.append({k: item.get(k) for k in ("orderId", "purchaseToken")})
+        page_token = (reply.get("tokenPagination") or {}).get("nextPageToken")
+        if not page_token:
+            break
+    return out
+
+
+# --- Apple: the signed data (JWS) ------------------------------------------------
+
+# Apple Root CA - G3 (https://www.apple.com/certificateauthority/AppleRootCA-G3.cer),
+# SHA-256 63:34:3A:BF:B8:9A:6A:03:EB:B5:7E:9B:3F:5F:A7:BE:7C:4F:5C:75:6F:30:17:B3:A8:C4:88:C3:65:3E:91:79,
+# valid until 30 Apr 2039. The root of every App Store signed transaction and notification.
+APPLE_ROOT_CA_G3_PEM = b"""-----BEGIN CERTIFICATE-----
+MIICQzCCAcmgAwIBAgIILcX8iNLFS5UwCgYIKoZIzj0EAwMwZzEbMBkGA1UEAwwS
+QXBwbGUgUm9vdCBDQSAtIEczMSYwJAYDVQQLDB1BcHBsZSBDZXJ0aWZpY2F0aW9u
+IEF1dGhvcml0eTETMBEGA1UECgwKQXBwbGUgSW5jLjELMAkGA1UEBhMCVVMwHhcN
+MTQwNDMwMTgxOTA2WhcNMzkwNDMwMTgxOTA2WjBnMRswGQYDVQQDDBJBcHBsZSBS
+b290IENBIC0gRzMxJjAkBgNVBAsMHUFwcGxlIENlcnRpZmljYXRpb24gQXV0aG9y
+aXR5MRMwEQYDVQQKDApBcHBsZSBJbmMuMQswCQYDVQQGEwJVUzB2MBAGByqGSM49
+AgEGBSuBBAAiA2IABJjpLz1AcqTtkyJygRMc3RCV8cWjTnHcFBbZDuWmBSp3ZHtf
+TjjTuxxEtX/1H7YyYl3J6YRbTzBPEVoA/VhYDKX1DyxNB0cTddqXl5dvMVztK517
+IDvYuVTZXpmkOlEKMaNCMEAwHQYDVR0OBBYEFLuw3qFYM4iapIqZ3r6966/ayySr
+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMDA2gA
+MGUCMQCD6cHEFl4aXTQY2e3v9GwOAEZLuN+yRhHFD/3meoyhpmvOwgPUnPWTxnS4
+at+qIxUCMG1mihDK1A3UT82NQz60imOlM27jbdoXt2QfyFMm+YhidDkLF1vLUagM
+6BgD56KyKA==
+-----END CERTIFICATE-----
+"""
+
+_LEAF_MARKER = x509.ObjectIdentifier("1.2.840.113635.100.6.11.1")
+_INTERMEDIATE_MARKER = x509.ObjectIdentifier("1.2.840.113635.100.6.2.1")
+_MAX_JWS = 16_384
+
+
+class BadSignedData(Exception):
+    """Not a JWS signed by Apple's App Store (wrong shape, chain, marker
+    or signature)."""
+
+
+def apple_roots() -> tuple[bytes, ...]:
+    """The DER of the trusted root(s)."""
+    cert = x509.load_pem_x509_certificate(APPLE_ROOT_CA_G3_PEM)
+    return (cert.public_bytes(serialization.Encoding.DER),)
+
+
+def _has_ext(cert: x509.Certificate, oid: x509.ObjectIdentifier) -> bool:
+    try:
+        cert.extensions.get_extension_for_oid(oid)
+    except x509.ExtensionNotFound:
+        return False
+    return True
+
+
+def _valid_at(cert: x509.Certificate, at: datetime) -> bool:
+    return cert.not_valid_before_utc <= at <= cert.not_valid_after_utc
+
+
+def verify_apple_jws(jws: object, *, roots: tuple[bytes, ...], now: datetime) -> dict:
+    """The payload of an App Store JWS, or `BadSignedData`. `roots`: the
+    DER of the trusted roots (production: `apple_roots()`; the tests pass a
+    root of their own). Never raises anything else on hostile input."""
+    try:
+        return _verify_apple_jws(jws, roots, now)
+    except BadSignedData:
+        raise
+    except Exception as exc:  # noqa: BLE001 - hostile input: one answer for all of it
+        raise BadSignedData(type(exc).__name__) from None
+
+
+def _verify_apple_jws(jws: object, roots: tuple[bytes, ...], now: datetime) -> dict:
+    if not isinstance(jws, str) or not jws or len(jws) > _MAX_JWS:
+        raise BadSignedData("shape")
+    parts = jws.split(".")
+    if len(parts) != 3:
+        raise BadSignedData("shape")
+    try:
+        header = json.loads(_b64url_decode(parts[0]))
+        payload = json.loads(_b64url_decode(parts[1]))
+        sig = _b64url_decode(parts[2])
+    except (ValueError, binascii.Error):
+        raise BadSignedData("encoding") from None
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        raise BadSignedData("shape")
+    if header.get("alg") != "ES256":
+        raise BadSignedData("alg")
+    chain = header.get("x5c")
+    if not isinstance(chain, list) or len(chain) != 3 or not all(isinstance(c, str) for c in chain):
+        raise BadSignedData("x5c")
+    try:
+        ders = [base64.b64decode(c, validate=True) for c in chain]
+    except (ValueError, binascii.Error):
+        raise BadSignedData("x5c") from None
+    if ders[2] not in roots:
+        raise BadSignedData("root")
+    leaf, inter, root = (x509.load_der_x509_certificate(d) for d in ders)
+    for cert in (leaf, inter, root):
+        if not _valid_at(cert, now):
+            raise BadSignedData("expired")
+    if not _has_ext(leaf, _LEAF_MARKER) or not _has_ext(inter, _INTERMEDIATE_MARKER):
+        raise BadSignedData("marker")
+    try:
+        bc = inter.extensions.get_extension_for_class(x509.BasicConstraints).value
+    except x509.ExtensionNotFound:
+        raise BadSignedData("ca") from None
+    if not bc.ca:
+        raise BadSignedData("ca")
+    try:
+        inter.verify_directly_issued_by(root)
+        leaf.verify_directly_issued_by(inter)
+    except (ValueError, TypeError, InvalidSignature):
+        raise BadSignedData("chain") from None
+    pub = leaf.public_key()
+    if not isinstance(pub, ec.EllipticCurvePublicKey) or not isinstance(pub.curve, ec.SECP256R1):
+        raise BadSignedData("leaf key")
+    if len(sig) != 64:
+        raise BadSignedData("signature")
+    der_sig = encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big"))
+    try:
+        pub.verify(der_sig, (parts[0] + "." + parts[1]).encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        raise BadSignedData("signature") from None
+    return payload
+
+
+# --- Apple: the App Store Server API ------------------------------------------------
+
+APPLE_API = "https://api.storekit.itunes.apple.com"
+APPLE_API_SANDBOX = "https://api.storekit-sandbox.itunes.apple.com"
+
+
+@dataclass(frozen=True)
+class AppleKey:
+    """An In-App Purchase key (App Store Connect › Users and Access ›
+    Integrations › In-App Purchase). `repr=False` on the key."""
+
+    key_id: str
+    issuer_id: str
+    private_key_pem: bytes
+
+    def __repr__(self) -> str:
+        return f"AppleKey(key_id={self.key_id!r}, issuer_id=<set>, private_key=<set>)"
+
+
+def apple_api_token(key: AppleKey, bundle: str, now: int) -> str:
+    header = {"alg": "ES256", "kid": key.key_id, "typ": "JWT"}
+    claims = {"iss": key.issuer_id, "iat": now, "exp": now + 1200, "aud": "appstoreconnect-v1", "bid": bundle}
+    signing_input = (
+        b64url(json.dumps(header, separators=(",", ":")).encode())
+        + "."
+        + b64url(json.dumps(claims, separators=(",", ":")).encode())
+    )
+    private = serialization.load_pem_private_key(key.private_key_pem, password=None)
+    if not isinstance(private, ec.EllipticCurvePrivateKey):
+        raise StoreUnavailable("apple key is not EC")
+    r, s = decode_dss_signature(private.sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256())))
+    return signing_input + "." + b64url(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+
+
+def apple_transaction_verdict(
+    info: dict, *, bundle: str, product: str, allow_sandbox: bool
+) -> Verdict:
+    """The verdict for a verified `JWSTransactionDecodedPayload`."""
+    if info.get("bundleId") != bundle or info.get("productId") != product:
+        return Verdict("product")
+    env = info.get("environment")
+    if env != "Production" and not (allow_sandbox and env == "Sandbox"):
+        return Verdict("test")
+    original = info.get("originalTransactionId")
+    if not isinstance(original, str) or not original.isdigit() or len(original) > 24:
+        return Verdict("not-paid")
+    key = f"apple:{original}"
+    if info.get("revocationDate") is not None:
+        return Verdict("refunded", key)
+    return Verdict("paid", key)
+
+
+def apple_check(
+    key: AppleKey, fetch: Fetch, *, bundle: str, product: str, transaction_id: str,
+    roots: tuple[bytes, ...], now: datetime, allow_sandbox: bool = False,
+) -> Verdict:
+    """`GET /inApps/v1/transactions/{id}` (production; the sandbox only
+    when `allow_sandbox` and production does not know the id, as Apple
+    advises for TestFlight and App Review)."""
+    bases = [APPLE_API] + ([APPLE_API_SANDBOX] if allow_sandbox else [])
+    for base in bases:
+        token = apple_api_token(key, bundle, int(now.timestamp()))
+        url = f"{base}/inApps/v1/transactions/{urllib.parse.quote(transaction_id, safe='')}"
+        status, raw = fetch("GET", url, {"Authorization": f"Bearer {token}"}, None)
+        if status == 404:
+            continue
+        if status == 400:
+            return Verdict("not-paid")
+        if status != 200:
+            raise StoreUnavailable(f"apple http {status}")
+        try:
+            signed = json.loads(raw).get("signedTransactionInfo")
+        except (ValueError, AttributeError):
+            raise StoreUnavailable("apple reply") from None
+        try:
+            info = verify_apple_jws(signed, roots=roots, now=now)
+        except BadSignedData:
+            raise StoreUnavailable("apple reply signature") from None
+        return apple_transaction_verdict(info, bundle=bundle, product=product, allow_sandbox=allow_sandbox)
+    return Verdict("not-paid")
+
+
+def utc(ts: float) -> datetime:
+    return datetime.fromtimestamp(ts, timezone.utc)

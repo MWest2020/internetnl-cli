@@ -252,7 +252,7 @@ def test_forgetting_lowers_the_count_toward_auto_revoke(bazibo_env, conn, clock)
     bz = load(env).bazibo
     code, code_id = mint(env)
     rec = lambda n: bazibo_activation.record_activation(  # noqa: E731
-        conn, bz, code_id, bytes.fromhex(_device(n)), clock())
+        conn, bz, code_id, bytes.fromhex(_device(n)), clock()).status
     assert [rec(n) for n in (1, 2, 3)] == ["ok", "limit", "revoked"]
     assert admin.main(["bazibo", "unrevoke", code_id], env=env) == 0
     assert run(env, "--code", code, "--device", _device(3))[0] == 0

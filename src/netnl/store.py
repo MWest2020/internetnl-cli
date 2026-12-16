@@ -320,7 +320,63 @@ def migrate(conn: sqlite3.Connection) -> None:
     """Idempotent: safe to call on every startup."""
     conn.executescript(_SCHEMA)
     _ensure_audit_detail_column(conn)
+    for product in UNLOCK_PRODUCTS:
+        _ensure_device_columns(conn, product)
+        _ensure_column(conn, _tbl(product, "issuance"), "home", "TEXT")
     conn.executescript(_CREATE_TRIGGERS)
+
+
+# Columns added to `<product>_device` for one code in several apps and the
+# self-service "forget devices" (Mark, 16 Dec 2026: Bazibo 10, Zirabo 10 per
+# code, auto-revoke at 50 activations in all): which app counted the device
+# (the product's own name for every row from before), the *date* the device
+# was forgotten (NULL while it counts), and how often it was activated (1,
+# plus one for every return after being forgotten). Added in place, like
+# `audit.detail`, and safe against two processes migrating at once.
+_DEVICE_COLUMNS = (
+    ("app", "TEXT NOT NULL DEFAULT '{product}'"),
+    ("forgotten_on", "TEXT"),
+    ("activations", "INTEGER NOT NULL DEFAULT 1"),
+)
+
+
+def _ensure_device_columns(conn: sqlite3.Connection, product: str) -> None:
+    for name, decl in _DEVICE_COLUMNS:
+        _ensure_column(conn, _tbl(product, "device"), name, decl.format(product=product))
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, name: str, decl: str) -> None:
+    """Add a column in place once; a concurrent migration that won the
+    race is fine (see `_ensure_audit_detail_column`). `table`, `name` and
+    `decl` come from this module only, never from input.
+
+    `<product>_issuance.home` (Mark, 16 Dec 2026): the app a code was
+    bought for. NULL for every code from before and for web purchases:
+    the product's own app (Bazibo). A Zirabo store purchase writes
+    `zirabo`. A code may be used on more devices in its home app than in
+    our other apps (`NETNL_BAZIBO_APP_LIMITS`)."""
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if name in columns:
+        return
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    except sqlite3.OperationalError:
+        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if name not in columns:
+            raise
+
+
+def code_home(conn: sqlite3.Connection, code_id: str, product: str = "bazibo") -> str | None:
+    """The home app recorded for a code id, or None (the product's own)."""
+    row = conn.execute(
+        f"SELECT home FROM {_tbl(product, 'issuance')} WHERE code_id = ? AND home IS NOT NULL LIMIT 1",
+        (code_id,),
+    ).fetchone()
+    return row["home"] if row is not None else None
+
+
+def set_issuance_home(conn: sqlite3.Connection, txn_id: str, home: str, product: str = "bazibo") -> None:
+    conn.execute(f"UPDATE {_tbl(product, 'issuance')} SET home = ? WHERE txn_id = ?", (home, txn_id))
 
 
 def _ensure_audit_detail_column(conn: sqlite3.Connection) -> None:
@@ -753,14 +809,33 @@ def bazibo_session_rows(conn: sqlite3.Connection, txn_id: str, product: str = "b
 ADMIN_TXN_PREFIX = "admin-"
 
 
+# `bazibo_issuance.txn_id` prefixes of codes for a store purchase
+# (`netnl.bazibo_store`): `play:<orderId>`, `play:tok:<hash>` and
+# `apple:<originalTransactionId>`. Like `admin-`, refused as an external
+# transaction id, and counted against their own hourly cap, not the buyers'.
+STORE_TXN_PREFIXES = ("play:", "apple:")
+
+
 def count_bazibo_issuances_since(conn: sqlite3.Connection, cutoff_iso: str, product: str = "bazibo") -> int:
     """The buyers' hourly cap (`NETNL_SUPPORTER_MAX_PER_HOUR`). Codes minted
-    through `netnl-admin-serve` (`admin-*`) have their own caps and never
-    count here, so operator mints cannot block a paying buyer."""
+    through `netnl-admin-serve` (`admin-*`) and codes for a store purchase
+    (`play:*`, `apple:*`) have their own caps and never count here, so
+    neither can block a paying web buyer."""
     row = conn.execute(
         f"SELECT COUNT(*) AS n FROM {_tbl(product, 'issuance')} WHERE created_at >= ? "
-        "AND txn_id NOT GLOB ?",
-        (cutoff_iso, ADMIN_TXN_PREFIX + "*"),
+        "AND txn_id NOT GLOB ? AND txn_id NOT GLOB ? AND txn_id NOT GLOB ?",
+        (cutoff_iso, ADMIN_TXN_PREFIX + "*", *(p + "*" for p in STORE_TXN_PREFIXES)),
+    ).fetchone()
+    return int(row["n"])
+
+
+def count_store_issuances_since(conn: sqlite3.Connection, cutoff_iso: str, product: str = "bazibo") -> int:
+    """Codes for store purchases minted at or after `cutoff_iso`
+    (`NETNL_BAZIBO_STORE_MAX_PER_HOUR`)."""
+    row = conn.execute(
+        f"SELECT COUNT(*) AS n FROM {_tbl(product, 'issuance')} WHERE created_at >= ? "
+        "AND (txn_id GLOB ? OR txn_id GLOB ?)",
+        (cutoff_iso, *(p + "*" for p in STORE_TXN_PREFIXES)),
     ).fetchone()
     return int(row["n"])
 
@@ -854,6 +929,96 @@ def delete_bazibo_device_rows(
             (code_id, device_hash),
         )
     return int(cur.rowcount)
+
+
+# --- one code, several apps; self-service forget (Mark, 16 Dec 2026) ---------
+# A device row belongs to one app; it counts while `forgotten_on` is NULL.
+# Accepted iff its rank among the code's counting rows *of its app* (by `id`)
+# is within the limit. The abuse cap counts every activation ever
+# (`SUM(activations)`, forgotten rows included), so forgetting frees a slot
+# in an app but never resets the road to auto-revoke.
+
+
+def find_app_device(conn: sqlite3.Connection, code_id: str, device_hash: str, product: str = "bazibo") -> sqlite3.Row | None:
+    return conn.execute(
+        f"SELECT id, app, first_seen, last_seen, forgotten_on, activations FROM {_tbl(product, 'device')} "
+        "WHERE code_id = ? AND device_hash = ?",
+        (code_id, device_hash),
+    ).fetchone()
+
+
+def insert_app_device(
+    conn: sqlite3.Connection, code_id: str, device_hash: str, day: str, app: str, product: str = "bazibo"
+) -> int:
+    cur = conn.execute(
+        f"INSERT INTO {_tbl(product, 'device')} (code_id, device_hash, first_seen, last_seen, app) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (code_id, device_hash, day, day, app),
+    )
+    return int(cur.lastrowid)
+
+
+def return_app_device(conn: sqlite3.Connection, row_id: int, day: str, product: str = "bazibo") -> None:
+    """A forgotten device activates again: it counts again, as one more
+    activation. Its place in the queue is its original `id`."""
+    conn.execute(
+        f"UPDATE {_tbl(product, 'device')} SET forgotten_on = NULL, activations = activations + 1, "
+        "last_seen = ? WHERE id = ?",
+        (day, row_id),
+    )
+
+
+def total_activations(conn: sqlite3.Connection, code_id: str, product: str = "bazibo") -> int:
+    row = conn.execute(
+        f"SELECT COALESCE(SUM(activations), 0) AS n FROM {_tbl(product, 'device')} WHERE code_id = ?",
+        (code_id,),
+    ).fetchone()
+    return int(row["n"])
+
+
+def count_app_devices(conn: sqlite3.Connection, code_id: str, app: str, product: str = "bazibo") -> int:
+    """Devices that count for this code in this app (not forgotten)."""
+    row = conn.execute(
+        f"SELECT COUNT(*) AS n FROM {_tbl(product, 'device')} "
+        "WHERE code_id = ? AND app = ? AND forgotten_on IS NULL",
+        (code_id, app),
+    ).fetchone()
+    return int(row["n"])
+
+
+def app_device_rank(conn: sqlite3.Connection, code_id: str, app: str, row_id: int, product: str = "bazibo") -> int:
+    row = conn.execute(
+        f"SELECT COUNT(*) AS n FROM {_tbl(product, 'device')} "
+        "WHERE code_id = ? AND app = ? AND forgotten_on IS NULL AND id <= ?",
+        (code_id, app, row_id),
+    ).fetchone()
+    return int(row["n"])
+
+
+def forget_app_devices(
+    conn: sqlite3.Connection, code_id: str, app: str, day: str, *,
+    except_id: int | None = None, only_id: int | None = None, product: str = "bazibo",
+) -> int:
+    """Mark devices of this code in this app forgotten (dated `day`): all
+    but `except_id`, or only `only_id`. Returns how many."""
+    sql = (
+        f"UPDATE {_tbl(product, 'device')} SET forgotten_on = ? "
+        "WHERE code_id = ? AND app = ? AND forgotten_on IS NULL"
+    )
+    params: list = [day, code_id, app]
+    if only_id is not None:
+        sql += " AND id = ?"
+        params.append(only_id)
+    elif except_id is not None:
+        sql += " AND id != ?"
+        params.append(except_id)
+    return int(conn.execute(sql, params).rowcount)
+
+
+# --- codes for a store purchase (`netnl.bazibo_store`) ------------------------
+# `bazibo_issuance` rows with state `store`: the code was shown in an app to
+# the buyer of a Google Play or App Store purchase; no mail, no email.
+BAZIBO_STORE = "store"
 
 
 def bazibo_code_id_issued(conn: sqlite3.Connection, code_id: str, product: str = "bazibo") -> bool:

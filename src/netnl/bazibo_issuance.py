@@ -180,10 +180,11 @@ def _process(
     assert cfg is not None and bz is not None
     product = bz.product
     fmt = bazibo.FORMATS[product]
-    # `admin-` belongs to `netnl-admin-serve`: such a row would escape the
+    # `admin-` belongs to `netnl-admin-serve`, `play:`/`apple:` to the store
+    # claim (`netnl.bazibo_store`): such a row would escape the
     # buyers' hourly cap and eat the operator's caps. No real BMC, Stripe or
     # poller id has it; refuse before anything is written.
-    if delivery.transaction_id.startswith(store.ADMIN_TXN_PREFIX):
+    if delivery.transaction_id.startswith((store.ADMIN_TXN_PREFIX, *store.STORE_TXN_PREFIXES)):
         _logger.warning("event=ignored decision=reserved_txn_prefix")
         return "ignored", ""
 
@@ -203,11 +204,18 @@ def _process(
             fmt=fmt,
         )
         link, link_pages = bazibo.links(code, fmt, bz.link_base)
-        build = mail.build_nines_mail if product == "nines" else mail.build_bazibo_mail
-        code_mail = build(
-            to=delivery.email, code=code, link=link, link_pages=link_pages,
-            device_limit=bz.device_limit,
-        )
+        if product == "nines":
+            code_mail = mail.build_nines_mail(
+                to=delivery.email, code=code, link=link, link_pages=link_pages,
+                device_limit=bz.device_limit,
+            )
+        else:
+            # A web purchase's code has Bazibo as its home app.
+            code_mail = mail.build_bazibo_mail(
+                to=delivery.email, code=code, link=link, link_pages=link_pages,
+                device_limit=bz.device_limit,
+                apps=mail.all_apps_lines(bz.app_limits) if bz.mail_all_apps else None,
+            )
         try:
             sender(code_mail)
         except Exception:

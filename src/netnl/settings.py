@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import math
 from datetime import datetime, timezone
 import os
@@ -488,7 +489,7 @@ _BAZIBO_DEFAULT_ORIGINS = ("https://bazibo.nl", "https://mwest2020.github.io", *
 # var -> (attribute, default)
 _BAZIBO_NUMERIC_DEFAULTS = {
     "NETNL_BAZIBO_DEVICE_LIMIT": ("device_limit", 10),
-    "NETNL_BAZIBO_AUTO_REVOKE_AT": ("auto_revoke_at", 100),
+    "NETNL_BAZIBO_AUTO_REVOKE_AT": ("auto_revoke_at", 50),
     "NETNL_BAZIBO_ACTIVATE_PER_MINUTE": ("activate_per_minute", 10),
     "NETNL_BAZIBO_CLAIM_PER_MINUTE": ("claim_per_minute", 10),
     "NETNL_BMC_POLL_LOOKBACK_HOURS": ("poll_lookback_hours", 168),
@@ -526,6 +527,27 @@ class BaziboMail:
     from_addr: str | None = None
     from_name: str = "Bazibo"
     reply_to: str | None = None
+
+
+@dataclass(frozen=True)
+class StoreClaimSettings:
+    """`POST /bazibo/store-claim` (`netnl.bazibo_store`; Mark, 16 Dec 2026):
+    a code for the buyer of the full version in a store app, checked with
+    the store. On with `NETNL_BAZIBO_STORE_CLAIM=1`; each store answers 503
+    `off` until its credentials are set. `repr=False` on every secret."""
+
+    play_service_account: "dict | None" = field(default=None, repr=False)
+    # (package, product id) pairs whose Play purchases are ours.
+    play_products: tuple[tuple[str, str], ...] = ()
+    play_allow_test: bool = False
+    apple_key: "object | None" = field(default=None, repr=False)  # store_verify.AppleKey
+    # (bundle id, product id) pairs whose App Store purchases are ours.
+    apple_products: tuple[tuple[str, str], ...] = ()
+    apple_allow_sandbox: bool = False
+    per_minute: int = 10
+    max_per_hour: int = 60
+    # (app id, product id) -> the home app of the codes for its purchases.
+    homes: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -590,6 +612,32 @@ class BaziboSettings:
     # page's links point instead of the website, for a preview that checks
     # codes against a test key (MWest2020/nines docs/how-to/preview.md).
     link_base: str | None = None
+    # Codes for store buyers (`NETNL_BAZIBO_STORE_CLAIM`); Bazibo only.
+    store: "StoreClaimSettings | None" = None
+    # The apps that count devices for this product's codes, each as (app,
+    # limit in the code's home app, limit when the code's home is another
+    # app) — Mark, 16 Dec 2026: 10 in the app a code was bought for, 3 in
+    # our other app (`NETNL_BAZIBO_APP_LIMITS`, default
+    # "bazibo:10:3,zirabo:10:3"). The first is the product's own app: the
+    # home of every code without a recorded one, and the app of a body
+    # without `app`. Empty: the product's own name with `device_limit`.
+    app_limits: tuple[tuple[str, int, int], ...] = ()
+    # The new texts in the code mail and on the claim page ("Werkt op 10
+    # apparaten in Bazibo en op 3 in Zirabo"), `NETNL_BAZIBO_MAIL_ALL_APPS=1`.
+    mail_all_apps: bool = False
+
+    @property
+    def apps(self) -> tuple[str, ...]:
+        return tuple(a for a, _, _ in self.app_limits) or (self.product,)
+
+    def limit_for(self, app: str, home: str | None) -> int:
+        """Devices one code may count in `app`; `home` None means the
+        product's own app."""
+        home = home or self.apps[0]
+        for name, at_home, elsewhere in self.app_limits:
+            if name == app:
+                return at_home if app == home else elsewhere
+        return self.device_limit
 
 
 def _decode_seed(raw: str, var: str = "NETNL_BAZIBO_SIGNING_KEY") -> bytes:
@@ -930,7 +978,152 @@ def _load_bazibo(env: Mapping[str, str], *, supporter: SupporterSettings | None)
         alert_to=alert_to,
         alert_after_minutes=alert_after,
         mail=bazibo_mail,
+        store=_load_store_claim(env),
+        app_limits=_app_limits(env, numeric["device_limit"], numeric["auto_revoke_at"]),
+        mail_all_apps=_flag01(env, "NETNL_BAZIBO_MAIL_ALL_APPS"),
         **numeric,
+    )
+
+
+_APP_LIMIT_RE = re.compile(r"^([a-z][a-z0-9-]{0,31}):([0-9]{1,4}):([0-9]{1,4})$")
+
+
+def _app_limits(env: Mapping[str, str], device_limit: int, auto_revoke_at: int) -> tuple[tuple[str, int, int], ...]:
+    raw = env.get("NETNL_BAZIBO_APP_LIMITS")
+    if raw is None:
+        return (("bazibo", device_limit, 3), ("zirabo", device_limit, 3))
+    out = []
+    for item in (p.strip() for p in raw.split(",")):
+        if not item:
+            continue
+        m = _APP_LIMIT_RE.fullmatch(item)
+        if m is None:
+            raise SettingsError(f"NETNL_BAZIBO_APP_LIMITS entries must be <app>:<home limit>:<other limit>: got {item!r}")
+        name, at_home, elsewhere = m.group(1), int(m.group(2)), int(m.group(3))
+        if at_home < 1 or elsewhere < 1 or max(at_home, elsewhere) >= auto_revoke_at:
+            raise SettingsError(
+                "NETNL_BAZIBO_APP_LIMITS limits must be at least 1 and below NETNL_BAZIBO_AUTO_REVOKE_AT"
+            )
+        out.append((name, at_home, elsewhere))
+    if not out or out[0][0] != "bazibo" or len({n for n, _, _ in out}) != len(out):
+        raise SettingsError("NETNL_BAZIBO_APP_LIMITS must start with bazibo and name each app once")
+    return tuple(out)
+
+
+def _flag01(env: Mapping[str, str], var: str) -> bool:
+    value = env.get(var, "0")
+    if value not in ("0", "1"):
+        raise SettingsError(f"{var} must be 0 or 1: got {value!r}")
+    return value == "1"
+
+
+_PRODUCT_PAIR_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+:[A-Za-z0-9._]{1,100}(:[a-z][a-z0-9-]{0,31})?$"
+)
+# <app id>:<product id>[:<home app>] — the home app of the codes for that
+# product's purchases (Mark, 16 Dec 2026); `bazibo` when left out.
+_DEFAULT_PLAY_PRODUCTS = "work.westerweel.bazibo:unlock_all:bazibo,work.westerweel.zirabo:full_unlock:zirabo"
+_DEFAULT_APPLE_PRODUCTS = "work.westerweel.bazibo:unlock_all:bazibo"
+
+
+def _product_pairs(env: Mapping[str, str], var: str, default: str) -> tuple[tuple[str, str], ...]:
+    return tuple((a, p) for a, p, _ in _product_triples(env, var, default))
+
+
+def _product_triples(env: Mapping[str, str], var: str, default: str) -> tuple[tuple[str, str, str], ...]:
+    raw = env.get(var)
+    raw = default if raw is None else raw
+    out = []
+    for item in (p.strip() for p in raw.split(",")):
+        if not item:
+            continue
+        if not _PRODUCT_PAIR_RE.fullmatch(item):
+            raise SettingsError(f"{var} entries must be <app id>:<product id>[:<home app>]: got {item!r}")
+        parts = item.split(":")
+        out.append((parts[0], parts[1], parts[2] if len(parts) == 3 else "bazibo"))
+    return tuple(out)
+
+
+def _load_store_claim(env: Mapping[str, str]) -> "StoreClaimSettings | None":
+    """`NETNL_BAZIBO_STORE_CLAIM=1` and the stores' credentials. Fail-fast
+    on half a store: a service account that is not one, an Apple key with a
+    part missing."""
+    flag = env.get("NETNL_BAZIBO_STORE_CLAIM", "0")
+    if flag not in ("0", "1"):
+        raise SettingsError(f"NETNL_BAZIBO_STORE_CLAIM must be 0 or 1: got {flag!r}")
+    if flag != "1":
+        return None
+
+    sa = None
+    raw_sa = (env.get("NETNL_BAZIBO_PLAY_SERVICE_ACCOUNT") or "").strip()
+    if raw_sa:
+        try:
+            sa = json.loads(raw_sa)
+        except ValueError:
+            raise SettingsError("NETNL_BAZIBO_PLAY_SERVICE_ACCOUNT must be the service account's JSON key") from None
+        if (
+            not isinstance(sa, dict) or sa.get("type") != "service_account"
+            or not isinstance(sa.get("client_email"), str) or not isinstance(sa.get("private_key"), str)
+        ):
+            raise SettingsError(
+                "NETNL_BAZIBO_PLAY_SERVICE_ACCOUNT must be a service account JSON key "
+                "(type service_account, client_email, private_key)"
+            )
+
+    from netnl import store_verify  # late: keeps settings importable without cryptography's x509 at module load
+
+    apple_parts = {
+        var: (env.get(var) or "").strip()
+        for var in ("NETNL_BAZIBO_APPLE_KEY_ID", "NETNL_BAZIBO_APPLE_ISSUER_ID", "NETNL_BAZIBO_APPLE_PRIVATE_KEY")
+    }
+    apple_key = None
+    if any(apple_parts.values()):
+        missing = [var for var, value in apple_parts.items() if not value]
+        if missing:
+            raise SettingsError(f"Apple In-App Purchase key incomplete: {', '.join(missing)} missing")
+        pem = apple_parts["NETNL_BAZIBO_APPLE_PRIVATE_KEY"].replace("\\n", "\n").encode()
+        try:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+
+            private = serialization.load_pem_private_key(pem, password=None)
+        except (ValueError, TypeError):
+            raise SettingsError("NETNL_BAZIBO_APPLE_PRIVATE_KEY must be the .p8 key (PEM)") from None
+        if not isinstance(private, ec.EllipticCurvePrivateKey):
+            raise SettingsError("NETNL_BAZIBO_APPLE_PRIVATE_KEY must be an EC (.p8) key")
+        apple_key = store_verify.AppleKey(
+            key_id=apple_parts["NETNL_BAZIBO_APPLE_KEY_ID"],
+            issuer_id=apple_parts["NETNL_BAZIBO_APPLE_ISSUER_ID"],
+            private_key_pem=pem,
+        )
+
+    def flag01(var: str) -> bool:
+        value = env.get(var, "0")
+        if value not in ("0", "1"):
+            raise SettingsError(f"{var} must be 0 or 1: got {value!r}")
+        return value == "1"
+
+    per_minute = _resolve_numeric(env, "NETNL_BAZIBO_STORE_PER_MINUTE", 10)
+    max_per_hour = _resolve_numeric(env, "NETNL_BAZIBO_STORE_MAX_PER_HOUR", 60)
+    if per_minute < 1 or max_per_hour < 1:
+        raise SettingsError("NETNL_BAZIBO_STORE_PER_MINUTE and _MAX_PER_HOUR must be at least 1")
+    return StoreClaimSettings(
+        play_service_account=sa,
+        play_products=_product_pairs(env, "NETNL_BAZIBO_PLAY_PRODUCTS", _DEFAULT_PLAY_PRODUCTS),
+        homes={
+            (a, p): h
+            for var, default in (
+                ("NETNL_BAZIBO_PLAY_PRODUCTS", _DEFAULT_PLAY_PRODUCTS),
+                ("NETNL_BAZIBO_APPLE_PRODUCTS", _DEFAULT_APPLE_PRODUCTS),
+            )
+            for a, p, h in _product_triples(env, var, default)
+        },
+        play_allow_test=flag01("NETNL_BAZIBO_PLAY_ALLOW_TEST"),
+        apple_key=apple_key,
+        apple_products=_product_pairs(env, "NETNL_BAZIBO_APPLE_PRODUCTS", _DEFAULT_APPLE_PRODUCTS),
+        apple_allow_sandbox=flag01("NETNL_BAZIBO_APPLE_ALLOW_SANDBOX"),
+        per_minute=per_minute,
+        max_per_hour=max_per_hour,
     )
 
 
