@@ -401,12 +401,16 @@ def handle_apple_notification(
 
 def sweep_play_voided(
     settings: Settings, now: datetime, fetch: store_verify.Fetch, *, days: int = 29,
-) -> tuple[int, int]:
+) -> tuple[int, int, list[str]]:
     """Every voided purchase of our Play apps in the last `days` (Google
     keeps 30 and refuses a `startTime` further back, so one day of margin): revoke the codes of those we issued one for. Returns (seen,
-    revoked now). A package Google will not answer for is skipped so the
-    others are still swept; then `StoreUnavailable` is raised at the end,
-    naming it, so the CronJob fails visibly."""
+    revoked now, no access): the last lists, as "package (reason)", the
+    packages our service account cannot reach at all (no access granted
+    in Play Console yet); those are skipped, not a failure. Any other
+    failure on a package is skipped so the others are still swept; then
+    `StoreUnavailable` is raised at the end, naming it, so the CronJob
+    fails visibly. So is a sweep that reached no package at all (our
+    credentials are more likely broken than every app unshared)."""
     bz = settings.bazibo
     assert bz is not None and bz.store is not None and bz.store.play_service_account is not None
     auth = store_verify.GoogleAuth(bz.store.play_service_account, fetch)
@@ -414,13 +418,19 @@ def sweep_play_voided(
     seen = revoked = 0
     conn = store.connect(settings.db)
     try:
-        failed = []
+        failed: list[str] = []
+        no_access: list[str] = []
+        reached = 0
         for package in sorted({p for p, _ in bz.store.play_products}):
             try:
                 voided = store_verify.play_voided(auth, fetch, package=package, start_ms=start_ms)
+            except store_verify.StoreNoAccess as exc:
+                no_access.append(f"{package} ({exc})")
+                continue
             except store_verify.StoreUnavailable as exc:
                 failed.append(f"{package}: {exc}")
                 continue
+            reached += 1
             for item in voided:
                 seen += 1
                 keys = []
@@ -442,4 +452,6 @@ def sweep_play_voided(
         conn.close()
     if failed:
         raise store_verify.StoreUnavailable(f"swept {seen} voided, revoked {revoked}; failed " + "; ".join(failed))
-    return seen, revoked
+    if no_access and not reached:
+        raise store_verify.StoreUnavailable("no package could be reached: " + "; ".join(no_access))
+    return seen, revoked, no_access

@@ -446,7 +446,9 @@ def _bazibo_forget_devices(conn, bz, args, now: datetime, stdout: IO[str], stder
 def _bazibo_store_voided(settings, now: datetime, stdout: IO[str], stderr: IO[str], *, fetch=None) -> int:
     """Exit 1 when Google cannot be asked, so a failing CronJob shows. Exit
     0 with a note while the store claim or the Play key is not set (the
-    CronJob can be in place before the key is)."""
+    CronJob can be in place before the key is), and exit 0 with a warning
+    per package the service account has no access to yet, as long as
+    every package it can reach was swept."""
     from netnl import bazibo_store, store_verify
 
     bz = settings.bazibo
@@ -454,10 +456,14 @@ def _bazibo_store_voided(settings, now: datetime, stdout: IO[str], stderr: IO[st
         print("skipped: NETNL_BAZIBO_STORE_CLAIM=1 and NETNL_BAZIBO_PLAY_SERVICE_ACCOUNT are not both set", file=stdout)
         return 0
     try:
-        seen, revoked = bazibo_store.sweep_play_voided(settings, now, fetch or store_verify.urllib_fetch)
+        seen, revoked, no_access = bazibo_store.sweep_play_voided(settings, now, fetch or store_verify.urllib_fetch)
     except store_verify.StoreUnavailable as exc:
         print(f"error: Google Play could not be asked ({exc})", file=stderr)
         return 1
+    for item in no_access:
+        package = item.split(" ", 1)[0]
+        print(f"warning: no Play access for {item} - grant the service account access to "
+              f"{package} in Play Console (Users and permissions); skipped", file=stderr)
     print(f"voided {seen}\trevoked now {revoked}", file=stdout)
     return 0
 
