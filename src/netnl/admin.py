@@ -100,6 +100,10 @@ def _build_parser():
     forget.add_argument(
         "--dry-run", action="store_true", help="print the count only; delete nothing",
     )
+    forget.add_argument(
+        "--app", metavar="APP",
+        help="with --device: the app that device id belongs to (default bazibo)",
+    )
     for name, text in (
         ("revoke", "revoke a code id (refused on every device from now on)"),
         ("unrevoke", "lift a revocation"),
@@ -390,7 +394,11 @@ def _bazibo_forget_devices(conn, bz, args, now: datetime, stdout: IO[str], stder
         if bz.device_salt is None:
             print("error: NETNL_BAZIBO_DEVICE_SALT is not set", file=stderr)
             return 1
-        hashed = bazibo_activation.device_hash(bz.device_salt, raw)
+        app = getattr(args, "app", None) or bz.apps[0]
+        if app not in bz.apps:
+            print(f"error: --app must be one of {', '.join(bz.apps)}", file=stderr)
+            return 1
+        hashed = bazibo_activation.app_device_hash(bz, raw, app)
 
     # The transaction only decides; nothing is printed inside it, so a
     # failing write to stdout/stderr can never trigger a second ROLLBACK.
@@ -436,13 +444,15 @@ def _bazibo_forget_devices(conn, bz, args, now: datetime, stdout: IO[str], stder
 
 
 def _bazibo_store_voided(settings, now: datetime, stdout: IO[str], stderr: IO[str], *, fetch=None) -> int:
-    """Exit 1 when Google cannot be asked, so a failing CronJob shows."""
+    """Exit 1 when Google cannot be asked, so a failing CronJob shows. Exit
+    0 with a note while the store claim or the Play key is not set (the
+    CronJob can be in place before the key is)."""
     from netnl import bazibo_store, store_verify
 
     bz = settings.bazibo
     if bz.store is None or bz.store.play_service_account is None:
-        print("error: NETNL_BAZIBO_STORE_CLAIM=1 and NETNL_BAZIBO_PLAY_SERVICE_ACCOUNT are needed", file=stderr)
-        return 1
+        print("skipped: NETNL_BAZIBO_STORE_CLAIM=1 and NETNL_BAZIBO_PLAY_SERVICE_ACCOUNT are not both set", file=stdout)
+        return 0
     try:
         seen, revoked = bazibo_store.sweep_play_voided(settings, now, fetch or store_verify.urllib_fetch)
     except store_verify.StoreUnavailable as exc:

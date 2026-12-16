@@ -23,6 +23,9 @@ only behind their `'test'` flags.
 - **Abuse cap**: a code is revoked for every device once it has had `NETNL_BAZIBO_AUTO_REVOKE_AT`
   (default now 50) activations in all apps together. A device that comes back after being
   forgotten counts as one more activation, so forgetting never resets the road to the cap.
+- **One device id is a different device in every app** (the app goes into the keyed hash), so a
+  place in one app never counts in another. A device refused with 409 waits in line: it gets the next
+  place that frees up in that app. A forgotten device that comes back joins the end of the line.
 - **Self-service forget**: `POST /bazibo/devices/forget` frees places in one app. Nothing about a
   device is stored but a keyed hash of a random id, so a parent cannot pick a device by name: the
   choices are "all other devices" and "this device".
@@ -49,14 +52,17 @@ code in this app. Nines' `/nines/activate` replies are unchanged.
 - **Google Play**: `purchases.products.get` with the issuer's own service account
   (`NETNL_BAZIBO_PLAY_SERVICE_ACCOUNT`, the JSON key). `purchaseState` 0 = paid, 1 = refunded/cancelled
   (410, and the code is revoked if one was issued), 2 = pending (402). License-tester purchases
-  (`purchaseType` 0) count only with `NETNL_BAZIBO_PLAY_ALLOW_TEST=1`; promo codes count. Key:
+  (`purchaseType` 0) count only with `NETNL_BAZIBO_PLAY_ALLOW_TEST=1`; promo codes count. A purchase
+  the app has not acknowledged yet gets 402 (Google refunds those after three days by itself). Key:
   `play:<orderId>`, or `play:tok:<sha256 of the token>` for an order without an id.
-  Refunds: `netnl-admin bazibo store-voided` (daily CronJob) reads `purchases.voidedpurchases` (30
-  days) for every package and revokes those codes.
+  Refunds: `netnl-admin bazibo store-voided` (daily CronJob) reads `purchases.voidedpurchases` (29
+  days, inside Google's 30) for every package and revokes those codes.
 - **App Store**: `GET /inApps/v1/transactions/{id}` with an In-App Purchase key
   (`NETNL_BAZIBO_APPLE_KEY_ID`, `_ISSUER_ID`, `_PRIVATE_KEY`); the signed answer is checked offline
   against the pinned Apple Root CA - G3 (chain, Apple's marker extensions, ES256). Key:
-  `apple:<originalTransactionId>`. `revocationDate` set = 410. Sandbox (TestFlight, App Review) only
+  `apple:<originalTransactionId>`. `revocationDate` set = 410. A Family Sharing transaction
+  (`inAppOwnershipType` `FAMILY_SHARED`) gets 402: one purchase, one code, the purchaser's. A refund
+  notification for an order that has no code yet leaves a marker, so a claim racing it gets 410. Sandbox (TestFlight, App Review) only
   with `NETNL_BAZIBO_APPLE_ALLOW_SANDBOX=1`. Refunds: the notifications route (`REFUND`, `REVOKE`;
   `REFUND_REVERSED` lifts a refund revocation, never another kind).
 - One code per order: asking again (or a restore with another transaction id) returns the same code.

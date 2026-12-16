@@ -761,3 +761,78 @@ def test_store_voided_sweeps_the_other_packages_when_one_fails(sc, stores, store
     assert admin.main(["bazibo", "store-voided"], env=store_env, stderr=err, store_fetch=stores) == 1
     assert "work.westerweel.zirabo" in err.getvalue()
     assert store.bazibo_revocation(_conn(app), bazibo.verify(TEST_PUB, code).code_id_hex) is not None
+
+
+def test_store_voided_is_a_quiet_no_op_without_the_play_key(store_env, stores):
+    env = {k: v for k, v in store_env.items() if k != "NETNL_BAZIBO_PLAY_SERVICE_ACCOUNT"}
+    out = io.StringIO()
+    assert admin.main(["bazibo", "store-voided"], env=env, stdout=out, store_fetch=stores) == 0
+    assert out.getvalue().startswith("skipped") and stores.calls == []
+
+
+# --- review round 1 (agy) -----------------------------------------------------------------------------------
+
+
+def test_one_device_id_is_a_different_device_in_every_app(sc):
+    # A device first seen in Bazibo cannot ride its Bazibo place into Zirabo's 3.
+    client, _ = sc
+    code = _code()
+    for n in range(1, 11):
+        assert activate(client, code, n).status_code == 200
+    z = [activate(client, code, n, app="zirabo").status_code for n in range(1, 11)]
+    assert z == [200, 200, 200] + [409] * 7
+    # Forgetting "others" in Zirabo touches only Zirabo's devices.
+    r = forget(client, code, 1, app="zirabo")
+    assert r.json()["forgotten"] == 9 and r.json()["limit"] == 3
+    assert activate(client, code, 10).json()["devices"] == 10
+
+
+def test_a_returning_device_joins_the_end_of_the_queue(store_env, fake_opener, clock, recording_sender, stores, pki):
+    env = dict(store_env, NETNL_BAZIBO_APP_LIMITS="bazibo:3:2,zirabo:3:2")
+    client, _ = _client(env, fake_opener, clock, recording_sender, stores, pki)
+    code = _code()
+    for n in (1, 2, 3):
+        assert activate(client, code, n).status_code == 200
+    assert forget(client, code, 1, scope="this").status_code == 200
+    assert activate(client, code, 4).status_code == 200      # takes the freed place
+    assert activate(client, code, 1).status_code == 409      # back, but behind device 4
+    assert activate(client, code, 4).status_code == 200      # 4 keeps its place
+
+
+def test_unacknowledged_play_purchase_gets_no_code_yet(sc, stores):
+    client, _ = sc
+    stores.play()
+    token, reply = stores.purchases[TOKEN][0], dict(stores.purchases[TOKEN][1], acknowledgementState=0)
+    stores.purchases[TOKEN] = (token, reply)
+    assert play_claim(client).json() == {"error": "not-paid"}
+
+
+def test_family_shared_transaction_gets_no_code_of_its_own(sc, stores):
+    client, _ = sc
+    stores.apple["2000000123456789"] = (200, dict(apple_txn(), inAppOwnershipType="FAMILY_SHARED"))
+    assert apple_claim(client).json() == {"error": "not-paid"}
+
+
+def test_refund_notification_before_the_claim_blocks_the_claim(sc, stores, pki):
+    client, app = sc
+    # Apple's notification wins the race against a claim that already passed its check.
+    assert _notify(client, pki, "REFUND", apple_txn(revoked=True)).json() == {"status": "ok"}
+    stores.apple["2000000123456789"] = (200, apple_txn())   # the API still said "paid"
+    assert apple_claim(client).json() == {"error": "refunded"}
+    # Reversed: the order may claim.
+    _notify(client, pki, "REFUND_REVERSED", apple_txn())
+    assert apple_claim(client).status_code == 200
+
+
+def test_voided_start_time_stays_inside_googles_30_days(sc, stores, store_env, clock):
+    admin.main(["bazibo", "store-voided"], env=store_env, stdout=io.StringIO(), store_fetch=stores)
+    starts = [int(urllib.parse.parse_qs(urllib.parse.urlsplit(u).query)["startTime"][0])
+              for _, u in stores.calls if "voidedpurchases" in u]
+    now_ms = datetime.now(timezone.utc).timestamp() * 1000
+    assert starts and all(now_ms - s < 29.5 * 86400 * 1000 for s in starts)
+
+
+def test_apple_notifications_are_rate_limited(sc, pki):
+    client, _ = sc
+    codes = [client.post(bazibo_store.APPLE_NOTIFY_PATH, content=b"{}").status_code for _ in range(61)]
+    assert codes[:60] == [400] * 60 and codes[60] == 429

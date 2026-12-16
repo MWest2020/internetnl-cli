@@ -958,14 +958,21 @@ def insert_app_device(
     return int(cur.lastrowid)
 
 
-def return_app_device(conn: sqlite3.Connection, row_id: int, day: str, product: str = "bazibo") -> None:
+def return_app_device(conn: sqlite3.Connection, row_id: int, day: str, product: str = "bazibo") -> int:
     """A forgotten device activates again: it counts again, as one more
-    activation. Its place in the queue is its original `id`."""
-    conn.execute(
-        f"UPDATE {_tbl(product, 'device')} SET forgotten_on = NULL, activations = activations + 1, "
-        "last_seen = ? WHERE id = ?",
-        (day, row_id),
+    activation, and joins the end of its app's queue (the row is written
+    anew, so it gets a new `id`). Returns the new row id."""
+    t = _tbl(product, "device")
+    old = conn.execute(
+        f"SELECT code_id, device_hash, first_seen, app, activations FROM {t} WHERE id = ?", (row_id,)
+    ).fetchone()
+    conn.execute(f"DELETE FROM {t} WHERE id = ?", (row_id,))
+    cur = conn.execute(
+        f"INSERT INTO {t} (code_id, device_hash, first_seen, last_seen, app, forgotten_on, activations) "
+        "VALUES (?, ?, ?, ?, ?, NULL, ?)",
+        (old["code_id"], old["device_hash"], old["first_seen"], day, old["app"], old["activations"] + 1),
     )
+    return int(cur.lastrowid)
 
 
 def total_activations(conn: sqlite3.Connection, code_id: str, product: str = "bazibo") -> int:

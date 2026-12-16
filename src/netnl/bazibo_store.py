@@ -51,6 +51,8 @@ CLAIM_PATH = "/bazibo/store-claim"
 APPLE_NOTIFY_PATH = "/bazibo/apple-notifications"
 # The revocation reason of a code whose store order was refunded or revoked.
 REFUND_REASON = "store-refund"
+# A store order refunded before its code was ever asked for.
+STORE_REFUNDED = "store-refunded"
 
 # A purchase token is ~150-200 characters of [A-Za-z0-9._-]; the JSON body
 # stays well under 2 KiB.
@@ -134,6 +136,9 @@ def issue_store_code(
             )
             _logger.info("event=%s-store-issued txn_id=%s code_id=%s", product, verdict.key, code_id)
         else:
+            if not row["code_id"]:
+                conn.execute("COMMIT")
+                return "refunded", ""
             code_id, created_at = row["code_id"], row["created_at"]
             home = row["home"] or bz.apps[0]
             revoked = store.bazibo_revocation(conn, code_id, product)
@@ -155,12 +160,26 @@ def issue_store_code(
 
 def revoke_store_order(
     conn: sqlite3.Connection, keys: "list[str] | tuple[str, ...]", now: datetime, *, source: str,
-    product: str = "bazibo",
+    product: str = "bazibo", tombstone: bool = False,
 ) -> str | None:
     """Revoke the code of the store order known by any of `keys` (refund,
     revocation). Returns the code id when it was revoked now, else None
-    (no such order, or already revoked)."""
+    (no such order, or already revoked). `tombstone`: for an order without
+    a code yet, write a row without a code id (state `store-refunded`), so
+    a claim racing this refund later answers 410 instead of minting."""
     at = store.utcnow_iso(lambda: now)
+    if tombstone and keys and keys[0] and not any(
+        k and store.find_bazibo_issuance(conn, k, product) is not None for k in keys
+    ):
+        store.insert_bazibo_issuance(
+            conn, txn_id=keys[0], code_id="", state=STORE_REFUNDED, attempts=0,
+            created_at=at, updated_at=at, product=product,
+        )
+        store.record_audit(
+            conn, at=at, credential=None, event=f"{product}-store-revoke",
+            detail=f"txn={keys[0]} code_id= source={source}",
+        )
+        return None
     for key in keys:
         if not key:
             continue
@@ -183,6 +202,13 @@ def unrevoke_store_order(conn: sqlite3.Connection, key: str, now: datetime, *, p
     row = store.find_bazibo_issuance(conn, key, product)
     if row is None:
         return False
+    if not row["code_id"]:
+        # A refund reversed before any code was asked for: the order may claim again.
+        conn.execute(
+            f"DELETE FROM {store._tbl(product, 'issuance')} WHERE txn_id = ? AND code_id = '' AND state = ?",
+            (key, STORE_REFUNDED),
+        )
+        return True
     revoked = store.bazibo_revocation(conn, row["code_id"], product)
     if revoked is None or revoked["reason"] != REFUND_REASON:
         return False
@@ -306,6 +332,11 @@ def register_routes(
 
     @app.post(APPLE_NOTIFY_PATH)
     async def apple_notification(request: Request) -> Response:
+        # Apple sends a handful a day; anything faster from one address is
+        # someone making us check certificates for nothing.
+        key = "apple-notify:" + _client_ip_key(request, bz.client_ip_header)
+        if not bazibo_activation._allow(key, 60, clock()):
+            return _error(429, "rate", {"Retry-After": "60"})
         body = await bazibo_activation.read_body(request, _MAX_NOTIFY_BYTES)
         if body is None:
             return _error(400, "invalid")
@@ -351,7 +382,9 @@ def handle_apple_notification(
         conn.execute("BEGIN IMMEDIATE")
         try:
             if kind in _REVOKING:
-                revoke_store_order(conn, [verdict.key], now, source=f"apple-{kind.lower()}", product=bz.product)
+                revoke_store_order(
+                    conn, [verdict.key], now, source=f"apple-{kind.lower()}", product=bz.product, tombstone=True,
+                )
             else:
                 unrevoke_store_order(conn, verdict.key, now, product=bz.product)
             conn.execute("COMMIT")
@@ -367,10 +400,10 @@ def handle_apple_notification(
 
 
 def sweep_play_voided(
-    settings: Settings, now: datetime, fetch: store_verify.Fetch, *, days: int = 30,
+    settings: Settings, now: datetime, fetch: store_verify.Fetch, *, days: int = 29,
 ) -> tuple[int, int]:
     """Every voided purchase of our Play apps in the last `days` (Google
-    keeps 30): revoke the codes of those we issued one for. Returns (seen,
+    keeps 30 and refuses a `startTime` further back, so one day of margin): revoke the codes of those we issued one for. Returns (seen,
     revoked now). A package Google will not answer for is skipped so the
     others are still swept; then `StoreUnavailable` is raised at the end,
     naming it, so the CronJob fails visibly."""

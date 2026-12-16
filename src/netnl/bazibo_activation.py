@@ -190,8 +190,20 @@ def parse_device(device: str) -> bytes | None:
     return bytes.fromhex(device)
 
 
-def device_hash(salt: bytes, device: bytes) -> str:
-    return hmac.new(salt, device, hashlib.sha256).hexdigest()
+def device_hash(salt: bytes, device: bytes, app: str | None = None) -> str:
+    """Keyed hash of a device id. In the product's own app (`app` None, or
+    the first of `BaziboSettings.apps`) exactly as before; in another app
+    the app's name goes in too, so one device id is a different device in
+    every app and a row of one app can never be found, counted or
+    forgotten through another (review of internetnl-cli#30)."""
+    if app is None:
+        return hmac.new(salt, device, hashlib.sha256).hexdigest()
+    return hmac.new(salt, app.encode("ascii") + b":" + device, hashlib.sha256).hexdigest()
+
+
+def app_device_hash(bz: BaziboSettings, device: bytes, app: str) -> str:
+    assert bz.device_salt is not None
+    return device_hash(bz.device_salt, device, None if app == bz.apps[0] else app)
 
 
 # --- the counting step ----------------------------------------------------
@@ -228,8 +240,9 @@ def _count_device(
         return "ok", row["id"]
     before = store.total_activations(conn, code_id, product)
     if row is not None:
-        store.return_app_device(conn, row["id"], today, product)
-        row_id = row["id"]
+        # Back at the end of the queue (a new `id`): a device that returns
+        # never jumps ahead of the devices that came in while it was gone.
+        row_id = store.return_app_device(conn, row["id"], today, product)
     else:
         row_id = store.insert_app_device(conn, code_id, hashed, today, app, product)
     # Exactly at the crossing, not `>=`: a code an operator has unrevoked
@@ -246,23 +259,17 @@ def _count_device(
     return "ok", row_id
 
 
-def _row_app(conn: sqlite3.Connection, row_id: int, product: str) -> str:
-    row = conn.execute(f"SELECT app FROM {store._tbl(product, 'device')} WHERE id = ?", (row_id,)).fetchone()
-    return row["app"]
-
-
 def record_activation(
     conn: sqlite3.Connection, bz: BaziboSettings, code_id: str, device: bytes, now: datetime,
     app: str | None = None,
 ) -> Outcome:
     """One `BEGIN IMMEDIATE` step. The product (`bz.product`) picks the
     tables and the event names; `app` the app whose devices this one joins
-    (the product's own when not given). A device that is already known
-    stays in the app it first came in through."""
+    (the product's own when not given)."""
     assert bz.device_salt is not None
     product = bz.product
     app = app or bz.apps[0]
-    hashed = device_hash(bz.device_salt, device)
+    hashed = app_device_hash(bz, device, app)
 
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -273,7 +280,6 @@ def record_activation(
         if status == "revoked":
             conn.execute("COMMIT")
             return Outcome("revoked")
-        app = _row_app(conn, row_id, product)
         home = store.code_home(conn, code_id, product) or bz.apps[0]
         limit = bz.limit_for(app, home)
         rank = store.app_device_rank(conn, code_id, app, row_id, product)
@@ -303,7 +309,7 @@ def record_forget(
     end."""
     assert bz.device_salt is not None
     product = bz.product
-    hashed = device_hash(bz.device_salt, device)
+    hashed = app_device_hash(bz, device, app)
     today = now.date().isoformat()
     at = store.utcnow_iso(lambda: now)
 
@@ -326,8 +332,6 @@ def record_forget(
             if status == "revoked":
                 conn.execute("COMMIT")
                 return Outcome("revoked")
-            # The device keeps the app it first came in through.
-            app = _row_app(conn, row_id, product)
             n = store.forget_app_devices(conn, code_id, app, today, except_id=row_id, product=product)
         store.record_audit(
             conn, at=at, credential=None, event=f"{product}-forget",

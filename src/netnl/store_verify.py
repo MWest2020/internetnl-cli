@@ -217,6 +217,11 @@ def play_check(
         return Verdict("test")
     if ptype == 2:
         return Verdict("not-paid")
+    # Not acknowledged yet: Google refunds an unacknowledged purchase after
+    # three days by itself, so no code before the app has acknowledged it
+    # (it does so right after the purchase; asking again a moment later works).
+    if purchase.get("acknowledgementState") != 1:
+        return Verdict("not-paid")
     return Verdict("paid", key, alt)
 
 
@@ -278,7 +283,7 @@ at+qIxUCMG1mihDK1A3UT82NQz60imOlM27jbdoXt2QfyFMm+YhidDkLF1vLUagM
 
 _LEAF_MARKER = x509.ObjectIdentifier("1.2.840.113635.100.6.11.1")
 _INTERMEDIATE_MARKER = x509.ObjectIdentifier("1.2.840.113635.100.6.2.1")
-_MAX_JWS = 16_384
+_MAX_JWS = 65_536
 
 
 class BadSignedData(Exception):
@@ -414,6 +419,11 @@ def apple_transaction_verdict(
     env = info.get("environment")
     if env != "Production" and not (allow_sandbox and env == "Sandbox"):
         return Verdict("test")
+    # Family Sharing: a family member's own transaction of the purchaser's
+    # one purchase. The code belongs to the purchaser (who can share it);
+    # one purchase never makes a code per family member.
+    if info.get("inAppOwnershipType", "PURCHASED") != "PURCHASED":
+        return Verdict("not-paid")
     original = info.get("originalTransactionId")
     if not isinstance(original, str) or not original.isdigit() or len(original) > 24:
         return Verdict("not-paid")
