@@ -559,7 +559,7 @@ def act_client(bazibo_env, fake_opener, clock, recording_sender):
 
 def test_valid_code_activates(act_client):
     resp = _activate(act_client, _code(), _device(1))
-    assert resp.status_code == 200 and resp.json() == {"status": "ok"}
+    assert resp.status_code == 200 and resp.json() == {"status": "ok", "devices": 1, "limit": 10, "home": "bazibo"}
 
 
 def test_dashed_uuid_device_is_accepted(act_client):
@@ -593,7 +593,7 @@ def test_device_limit_and_idempotent_reactivation(act_client, caplog):
     for n in range(1, 11):
         assert _activate(act_client, code, _device(n)).status_code == 200
     resp = _activate(act_client, code, _device(11))
-    assert resp.status_code == 409 and resp.json() == {"error": "limit"}
+    assert resp.status_code == 409 and resp.json() == {"error": "limit", "devices": 10, "limit": 10, "home": "bazibo"}
     # Known devices keep working; the refused one stays refused.
     for n in (1, 5, 10, 1):
         assert _activate(act_client, code, _device(n)).status_code == 200
@@ -603,21 +603,22 @@ def test_device_limit_and_idempotent_reactivation(act_client, caplog):
     assert _activate(act_client, _code(b"\x02" * 10), _device(11)).status_code == 200
 
 
-def test_auto_revoke_at_100_distinct_devices_with_the_defaults(bazibo_env, tmp_path, clock):
+def test_auto_revoke_at_50_activations_with_the_defaults(bazibo_env, tmp_path, clock):
+    # Mark, 16 Dec 2026: 10 devices per app, a code revoked at 50 activations.
     settings = load(bazibo_env)
     bz = settings.bazibo
-    assert (bz.device_limit, bz.auto_revoke_at) == (10, 100)
+    assert (bz.device_limit, bz.auto_revoke_at) == (10, 50)
     conn = store.connect(settings.db)
     store.migrate(conn)
     code_id = "ab" * 10
     now = clock()
-    outcomes = [bazibo_activation.record_activation(conn, bz, code_id, bytes.fromhex(_device(n)), now)
-                for n in range(1, 101)]
+    outcomes = [bazibo_activation.record_activation(conn, bz, code_id, bytes.fromhex(_device(n)), now).status
+                for n in range(1, 51)]
     assert outcomes[:10] == ["ok"] * 10
-    assert outcomes[10:99] == ["limit"] * 89
-    assert outcomes[99] == "revoked"
+    assert outcomes[10:49] == ["limit"] * 39
+    assert outcomes[49] == "revoked"
     # Now even a known, previously accepted device is refused.
-    assert bazibo_activation.record_activation(conn, bz, code_id, bytes.fromhex(_device(1)), now) == "revoked"
+    assert bazibo_activation.record_activation(conn, bz, code_id, bytes.fromhex(_device(1)), now).status == "revoked"
     assert store.bazibo_revocation(conn, code_id)["reason"] == "auto"
     conn.close()
 
@@ -737,7 +738,9 @@ def test_nothing_sensitive_in_logs_or_db_for_activation(bazibo_env, fake_opener,
         assert secret not in caplog.text
         assert secret not in dump
     cols = [r["name"] for r in store.connect(app.state.settings.db).execute("PRAGMA table_info(bazibo_device)")]
-    assert cols == ["id", "code_id", "device_hash", "first_seen", "last_seen"]
+    # The app, the date a device was forgotten, how often it was activated:
+    # still no IP, no user agent, no time of day.
+    assert cols == ["id", "code_id", "device_hash", "first_seen", "last_seen", "app", "forgotten_on", "activations"]
 
 
 def test_access_log_filter_drops_activation_lines():
@@ -784,7 +787,7 @@ def test_bazibo_tables_hold_no_email_column(bz_conn):
         cols = {r["name"] for r in bz_conn.execute(f"PRAGMA table_info({table})")}
         assert not cols & {"email", "ip", "user_agent", "code"}
     assert {r["name"] for r in bz_conn.execute("PRAGMA table_info(bazibo_issuance)")} == {
-        "id", "txn_id", "code_id", "state", "attempts", "created_at", "updated_at"}
+        "id", "txn_id", "code_id", "state", "attempts", "created_at", "updated_at", "home"}
 
 
 def test_issued_day_comes_from_the_first_attempt(bz_client, bz_conn, recording_sender, clock):

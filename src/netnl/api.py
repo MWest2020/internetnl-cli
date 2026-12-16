@@ -27,7 +27,7 @@ from starlette.requests import ClientDisconnect
 from internetnl_cli.client import Opener, urllib_opener
 from internetnl_cli.errors import ApiError, TransportError
 
-from netnl import auth, bazibo_activation, bazibo_claim, demo, limits, mail, store, stripe_webhook, supporter, upstream
+from netnl import auth, bazibo_activation, bazibo_claim, bazibo_store, demo, limits, mail, store, stripe_webhook, store_verify, supporter, upstream
 from netnl.errors import NetnlHTTPError
 from netnl.replies import API_VERSION, NOTICE, error_body
 from netnl.settings import Settings
@@ -154,6 +154,8 @@ def create_app(
     now: Callable[[], datetime] | None = None,
     sender: mail.Sender | None = None,
     stripe_fetch: "bazibo_claim.Fetch | None" = None,
+    store_fetch: "store_verify.Fetch | None" = None,
+    apple_roots: "tuple[bytes, ...] | None" = None,
 ) -> FastAPI:
     # No docs/openapi/redoc routes: those would leak framework-specific
     # paths outside the v2 shape this facade otherwise guarantees.
@@ -526,6 +528,16 @@ def create_app(
     # once `NETNL_BAZIBO_SIGNING_KEY` is set (answering 503 `off` until an
     # Extra is configured); without the key it is the ordinary 501.
     bazibo_activation.register_routes(app, settings)
+
+    # Codes for store buyers (`netnl.bazibo_store`): only while
+    # NETNL_BAZIBO_STORE_CLAIM=1. The stores' fetch and Apple's root are
+    # injectable for tests like `opener` and `stripe_fetch`.
+    if settings.bazibo is not None and settings.bazibo.store is not None:
+        bazibo_store.register_routes(
+            app, settings,
+            fetch=store_fetch or store_verify.urllib_fetch,
+            roots=apple_roots if apple_roots is not None else store_verify.apple_roots(),
+        )
 
     if settings.supporter is not None:
         # Opt-in `POST /webhooks/bmc` bridge (openspec/changes/

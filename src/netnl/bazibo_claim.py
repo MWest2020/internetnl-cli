@@ -381,7 +381,7 @@ _CODE_BODY = """\
 <hr>
 <p class="small">We hebben de code ook naar je gemaild. Komt die mail niet aan, bewaar dan deze code. De code werkt in alle browsers van je gezin (tot {device_limit} apparaten) en in de Android-app vanaf versie 1.17 (Instellingen › Al een code?), niet in de iPhone- en iPad-app.<br>
 <span lang="en" class="en">We also mailed it to you. If that mail does not arrive, keep this code. It works in every browser of your family (up to {device_limit} devices) and in the Android app from version 1.17 (Settings › Already have a code?), not in the iPhone and iPad app.</span></p>
-{contact}"""
+{apps}{contact}"""
 
 # Nines (MWest2020/nines #82): web only. It names the Android app's own way
 # to buy, and the iOS app not at all.
@@ -474,7 +474,19 @@ def render_code(code: str, bz: BaziboSettings) -> str:
         qr=qr,
         device_limit=int(bz.device_limit),
         contact=_contact(bz),
+        **({} if nines else {"apps": _apps(bz)}),
     ), title="Nines" if nines else "Bazibo")
+
+
+def _apps(bz: BaziboSettings) -> str:
+    """The five-language "10 in Bazibo, 3 in each other app" lines
+    (`NETNL_BAZIBO_MAIL_ALL_APPS=1`), or nothing."""
+    if not bz.mail_all_apps:
+        return ""
+    lines = mail.all_apps_lines(bz.app_limits)
+    return "".join(
+        f'<p class="small" lang="{lang}">{html.escape(text, quote=True)}</p>\n' for lang, text in lines
+    )
 
 
 def render_message(

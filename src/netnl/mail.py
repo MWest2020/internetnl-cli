@@ -265,7 +265,7 @@ Of vul de code zelf in bij Bazibo:
   {code}
 
 De code werkt in alle browsers van je gezin (tot {device_limit} apparaten) en in de Android-app vanaf versie 1.17 (Instellingen › Al een code?), niet in de iPhone- en iPad-app. Hij wordt op het apparaat zelf bewaard en je kunt hem altijd opnieuw invoeren vanuit deze mail.
-
+{apps_nl}
 Veel speelplezier!
 Mark, Bazibo
 
@@ -288,7 +288,7 @@ Or enter the code in Bazibo yourself:
   {code}
 
 The code works in every browser of your family (up to {device_limit} devices) and in the Android app from version 1.17 (Settings › Already have a code?), not in the iPhone and iPad app. It is kept on the device itself, and you can always enter it again from this mail.
-
+{apps_rest}
 Have fun playing!
 Mark, Bazibo
 """
@@ -322,11 +322,11 @@ _BAZIBO_HTML_TEMPLATE = """\
             <p style="margin:0 0 16px 0; font-size:13px; line-height:1.5;">Werkt die niet? <a href="{link_pages}" style="color:#2f7d4f;">Gebruik deze link</a>. Of scan de QR-code, of vul de code zelf in:</p>
             <p style="margin:0 0 16px 0; text-align:center;"><img src="cid:{qr_cid}" width="200" height="200" alt="QR-code met je Bazibo-link" style="display:inline-block; width:200px; height:200px;"></p>
             <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#f4f1ea; border-radius:6px; font-family:'SFMono-Regular', Consolas, Menlo, monospace; font-size:13px; word-break:break-all;">{code}</div>
-            <p style="margin:0 0 24px 0; font-size:13px; line-height:1.5; color:#555555;">De code werkt in alle browsers van je gezin (tot {device_limit} apparaten) en in de Android-app vanaf versie 1.17 (Instellingen › Al een code?), niet in de iPhone- en iPad-app. Hij wordt op het apparaat zelf bewaard en je kunt hem altijd opnieuw invoeren vanuit deze mail.</p>
+            <p style="margin:0 0 24px 0; font-size:13px; line-height:1.5; color:#555555;">De code werkt in alle browsers van je gezin (tot {device_limit} apparaten) en in de Android-app vanaf versie 1.17 (Instellingen › Al een code?), niet in de iPhone- en iPad-app. Hij wordt op het apparaat zelf bewaard en je kunt hem altijd opnieuw invoeren vanuit deze mail.</p>{apps_nl_html}
             <hr style="border:none; border-top:1px solid #eadfcf; margin:0 0 24px 0;">
             <h1 lang="en" style="margin:0 0 12px 0; font-size:20px;">Thank you!</h1>
             <p lang="en" style="margin:0 0 16px 0; font-size:15px; line-height:1.5;">{thanks_en} Open <a href="{link}" style="color:#2f7d4f;">this link</a> on the device your child plays on (or <a href="{link_pages}" style="color:#2f7d4f;">this one</a> if the first does not work), scan the QR code above, or enter the code above in Bazibo yourself.</p>
-            <p lang="en" style="margin:0 0 16px 0; font-size:13px; line-height:1.5; color:#555555;">The code works in every browser of your family (up to {device_limit} devices) and in the Android app from version 1.17 (Settings › Already have a code?), not in the iPhone and iPad app. It is kept on the device itself, and you can always enter it again from this mail.</p>
+            <p lang="en" style="margin:0 0 16px 0; font-size:13px; line-height:1.5; color:#555555;">The code works in every browser of your family (up to {device_limit} devices) and in the Android app from version 1.17 (Settings › Already have a code?), not in the iPhone and iPad app. It is kept on the device itself, and you can always enter it again from this mail.</p>{apps_rest_html}
             <p style="margin:0; font-size:14px;">Veel speelplezier! / Have fun playing!<br>Mark, Bazibo</p>
           </td>
         </tr>
@@ -337,6 +337,37 @@ _BAZIBO_HTML_TEMPLATE = """\
 </body>
 </html>
 """
+
+
+# One code for all our apps (Mark, 16 Dec 2026: "de appcode werkt voor 10
+# devices van die app en 3x een andere app"). Shown in the code mail and on
+# the claim page while `NETNL_BAZIBO_MAIL_ALL_APPS=1`, in the five languages
+# Bazibo speaks. `{home}`/`{other}`: app names; numbers from the settings.
+_ALL_APPS_LINES = (
+    ("nl", "Werkt op {home_limit} apparaten in {home}. In onze andere apps, zoals {other}, op {other_limit} apparaten per app. Je kunt oude apparaten zelf weghalen."),
+    ("en", "Works on {home_limit} devices in {home}. In our other apps, such as {other}, on {other_limit} devices per app. You can remove old devices yourself."),
+    ("de", "Funktioniert auf {home_limit} Geräten in {home}. In unseren anderen Apps, etwa {other}, auf {other_limit} Geräten pro App. Alte Geräte kannst du selbst entfernen."),
+    ("fr", "Fonctionne sur {home_limit} appareils dans {home}. Dans nos autres apps, comme {other}, sur {other_limit} appareils par app. Vous pouvez retirer vous-même les anciens appareils."),
+    ("es", "Funciona en {home_limit} dispositivos en {home}. En nuestras otras apps, como {other}, en {other_limit} dispositivos por app. Puedes quitar tú mismo los dispositivos antiguos."),
+)
+_APP_NAMES = {"bazibo": "Bazibo", "zirabo": "Zirabo", "nines": "Nines", "attago": "Attago",
+              "bazibo-draw": "Bazibo Draw", "bazibo-code": "Bazibo Code"}
+
+
+def all_apps_lines(app_limits, home: str = "bazibo") -> list[tuple[str, str]]:
+    """[(lang, sentence)] for a code whose home is `home`, from the
+    settings' `app_limits` ((app, home limit, other limit), ...). Empty
+    when there is no other app."""
+    limits = {a: (h, o) for a, h, o in app_limits}
+    others = [a for a in limits if a != home]
+    if home not in limits or not others:
+        return []
+    other = others[0]
+    values = {
+        "home": _APP_NAMES.get(home, home), "home_limit": limits[home][0],
+        "other": _APP_NAMES.get(other, other), "other_limit": limits[other][1],
+    }
+    return [(lang, text.format(**values)) for lang, text in _ALL_APPS_LINES]
 
 
 def qr_png(text: str) -> bytes:
@@ -351,16 +382,32 @@ def qr_png(text: str) -> bytes:
     return buffer.getvalue()
 
 
-def build_bazibo_mail(*, to: str, code: str, link: str, link_pages: str, device_limit: int) -> Mail:
+def build_bazibo_mail(
+    *, to: str, code: str, link: str, link_pages: str, device_limit: int,
+    apps: "list[tuple[str, str]] | None" = None,
+) -> Mail:
     """Interpolates only the code, its two links (fixed prefixes plus the
     code, which is base64url/`.` only) and an operator-configured integer —
     nothing from the BMC delivery. Every value is still HTML-escaped in the
     HTML part.
     """
     thanks_nl, thanks_en = _BAZIBO_THANKS
+    # `apps`: `all_apps_lines(...)`, or None/[] for the texts as before.
+    apps = apps or []
+    nl = [t for lang, t in apps if lang == "nl"]
+    rest = [t for lang, t in apps if lang != "nl"]
     body = _BAZIBO_BODY_TEMPLATE.format(
         link=link, link_pages=link_pages, code=code, device_limit=device_limit,
         thanks_nl=thanks_nl, thanks_en=thanks_en,
+        apps_nl="".join(f"\n{t}\n" for t in nl),
+        apps_rest="".join(f"\n{t}\n" for t in rest),
+    )
+    para = (
+        '\n            <p lang="{lang}" style="margin:0 0 16px 0; font-size:13px; line-height:1.5; color:#555555;">{text}</p>'
+    )
+    apps_nl_html = "".join(para.format(lang="nl", text=_html.escape(t, quote=True)) for t in nl)
+    apps_rest_html = "".join(
+        para.format(lang=lang, text=_html.escape(t, quote=True)) for lang, t in apps if lang != "nl"
     )
     html_body = _BAZIBO_HTML_TEMPLATE.format(
         link=_html.escape(link, quote=True),
@@ -370,6 +417,8 @@ def build_bazibo_mail(*, to: str, code: str, link: str, link_pages: str, device_
         qr_cid=_html.escape(_BAZIBO_QR_CID, quote=True),
         thanks_nl=_html.escape(thanks_nl, quote=True),
         thanks_en=_html.escape(thanks_en, quote=True),
+        apps_nl_html=apps_nl_html,
+        apps_rest_html=apps_rest_html,
     )
     image = InlineImage(cid=_BAZIBO_QR_CID, data=qr_png(link))
     return Mail(
