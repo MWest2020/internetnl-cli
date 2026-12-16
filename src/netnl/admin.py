@@ -460,9 +460,8 @@ def _bazibo_store_voided(settings, now: datetime, stdout: IO[str], stderr: IO[st
     except store_verify.StoreUnavailable as exc:
         print(f"error: Google Play could not be asked ({exc})", file=stderr)
         return 1
-    for item in no_access:
-        package = item.split(" ", 1)[0]
-        print(f"warning: no Play access for {item} - grant the service account access to "
+    for package, reason in no_access:
+        print(f"warning: no Play access for {package} ({reason}) - grant the service account access to "
               f"{package} in Play Console (Users and permissions); skipped", file=stderr)
     print(f"voided {seen}\trevoked now {revoked}", file=stdout)
     return 0

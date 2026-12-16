@@ -67,12 +67,14 @@ code in this app. Nines' `/nines/activate` replies are unchanged.
   `REFUND_REVERSED` lifts a refund revocation, never another kind).
 - **402 `not-paid` versus 502 `store`**: 402 only when the store answered about the purchase itself
   (Play 400/404/410 about the token, such as 400 `invalid` "Invalid Value"; Apple 404
-  `4040010`/`4040005`, 400 `4000006`). When the store cannot be asked about that app the answer
+  `4040010`/`4040005`, 400 `4000006`/`4000008`). When the store cannot be asked about that app the answer
   is 502 `store`: Play 404 `applicationNotFound` (the service account has no access to the app in
   Play Console), 401/403 (`permissionDenied`, `projectNotLinked`, ...), 404 `productNotFound` (our
   product config), 429 and 5xx; Apple 401/403 (key refused), 404 `4040001`/`4040003` (account or
   app unknown to the key; production then still tries the sandbox when that is allowed), 400
-  `4000002`, the retryable 404s, 429 and 5xx. The facade logs `event=bazibo-store-unavailable` with
+  `4000002` and other 400s not about the id, the retryable 404s, 429 and 5xx. With
+  `NETNL_BAZIBO_APPLE_ALLOW_SANDBOX=1`, a production "app unknown" plus a sandbox "no such
+  transaction" is 402 (meant for TestFlight before release; leave the switch off after launch). The facade logs `event=bazibo-store-unavailable` with
   Google's reason or Apple's error code (never a token).
   `store-voided` skips a package the service account has no access to with `warning: no Play
   access for <package> ...` and still exits 0 when every reachable package was swept; any other
