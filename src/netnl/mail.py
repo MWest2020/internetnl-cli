@@ -350,7 +350,18 @@ _ALL_APPS_LINES = (
     ("fr", "Fonctionne sur {home_limit} appareils dans {home}. Dans nos autres apps, comme {other}, sur {other_limit} appareils par app. Vous pouvez retirer vous-même les anciens appareils."),
     ("es", "Funciona en {home_limit} dispositivos en {home}. En nuestras otras apps, como {other}, en {other_limit} dispositivos por app. Puedes quitar tú mismo los dispositivos antiguos."),
 )
-_APP_NAMES = {"bazibo": "Bazibo", "zirabo": "Zirabo", "nines": "Nines", "attago": "Attago",
+# Which apps take the code, on westerweel.work (Mark, 23 Dec 2026: "als mensen hun code opzoeken dan ook
+# vermelden dat het bij andere apps te gebruiken is? En daar een page voor maken op westerweel.work?"):
+# appended to each language's line. Plain text in both parts (the mail names no tracked link).
+_CODE_PAGE = (
+    ("nl", "Welke apps de code nemen: westerweel.work/code/"),
+    ("en", "Which apps take the code: westerweel.work/en/code/"),
+    ("de", "Welche Apps den Code nehmen (auf Englisch): westerweel.work/en/code/"),
+    ("fr", "Les applis qui acceptent le code (en anglais)\u00a0: westerweel.work/en/code/"),
+    ("es", "Qué apps aceptan el código (en inglés): westerweel.work/en/code/"),
+)
+# Zirabo was renamed Cortibo on 18 Dec 2026; the app id stays "zirabo".
+_APP_NAMES = {"bazibo": "Bazibo", "zirabo": "Cortibo", "nines": "Nines", "attago": "Attago",
               "bazibo-draw": "Bazibo Draw", "bazibo-code": "Bazibo Code"}
 
 
@@ -367,7 +378,8 @@ def all_apps_lines(app_limits, home: str = "bazibo") -> list[tuple[str, str]]:
         "home": _APP_NAMES.get(home, home), "home_limit": limits[home][0],
         "other": _APP_NAMES.get(other, other), "other_limit": limits[other][1],
     }
-    return [(lang, text.format(**values)) for lang, text in _ALL_APPS_LINES]
+    page = dict(_CODE_PAGE)
+    return [(lang, f"{text.format(**values)} {page[lang]}") for lang, text in _ALL_APPS_LINES]
 
 
 def qr_png(text: str) -> bytes:

@@ -729,12 +729,16 @@ def test_no_purchase_token_or_key_in_logs_or_db(sc, stores, caplog, store_env):
 
 def test_all_apps_lines_in_five_languages():
     lines = dict(mail_mod.all_apps_lines((("bazibo", 10, 3), ("zirabo", 10, 3))))
-    assert lines["nl"] == ("Werkt op 10 apparaten in Bazibo. In onze andere apps, zoals Zirabo, "
-                           "op 3 apparaten per app. Je kunt oude apparaten zelf weghalen.")
+    assert lines["nl"] == ("Werkt op 10 apparaten in Bazibo. In onze andere apps, zoals Cortibo, "
+                           "op 3 apparaten per app. Je kunt oude apparaten zelf weghalen. "
+                           "Welke apps de code nemen: westerweel.work/code/")
     assert lines["en"].startswith("Works on 10 devices in Bazibo.")
+    assert lines["en"].endswith("Which apps take the code: westerweel.work/en/code/")
     assert set(lines) == {"nl", "en", "de", "fr", "es"}
+    for lang in ("de", "fr", "es"):
+        assert lines[lang].endswith("westerweel.work/en/code/"), lang
     mirror = dict(mail_mod.all_apps_lines((("bazibo", 10, 3), ("zirabo", 10, 3)), home="zirabo"))
-    assert mirror["nl"].startswith("Werkt op 10 apparaten in Zirabo. In onze andere apps, zoals Bazibo, op 3")
+    assert mirror["nl"].startswith("Werkt op 10 apparaten in Cortibo. In onze andere apps, zoals Bazibo, op 3")
     assert mail_mod.all_apps_lines((("nines", 5, 5),), home="nines") == []
 
 
@@ -742,12 +746,14 @@ def test_mail_carries_the_lines_only_with_the_switch():
     kw = dict(to="b@example.org", code=_code(), link="https://bazibo.nl/#unlock=x",
               link_pages="https://mwest2020.github.io/bazibo/#unlock=x", device_limit=10)
     before = mail_mod.build_bazibo_mail(**kw)
-    assert "Zirabo" not in before.body and "Zirabo" not in before.html
+    for word in ("Zirabo", "Cortibo", "westerweel.work/code"):
+        assert word not in before.body and word not in before.html, word
     lines = mail_mod.all_apps_lines((("bazibo", 10, 3), ("zirabo", 10, 3)))
     after = mail_mod.build_bazibo_mail(**kw, apps=lines)
     for _, text in lines:
         assert text in after.body
     assert 'lang="de"' in after.html and "Alte Geräte kannst du selbst entfernen." in after.html
+    assert "westerweel.work/code/" in after.html and "westerweel.work/en/code/" in after.body
 
 
 def test_settings_switch_for_the_mail_lines(store_env):

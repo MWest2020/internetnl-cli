@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The one-code line in the code mail and on the claim page (behind `NETNL_BAZIBO_MAIL_ALL_APPS`, still off)
+  ends with where to read which apps take the code: westerweel.work/code/ (EN /en/code/), as plain
+  text (Mark, 23 Dec 2026). Zirabo is named Cortibo there (renamed 18 Dec 2026; the app id stays `zirabo`).
 - One code for all our apps (Mark, 16 Dec 2026; docs/reference/bazibo-store-claim.md), a
   preview behind switches: `POST /bazibo/store-claim` gives the buyer of a Google Play or App
   Store purchase the same BZB1 code a web buyer gets, checked with the store server side
