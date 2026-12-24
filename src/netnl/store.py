@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import pathlib
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Callable
 
 from fastapi import Request
@@ -184,6 +184,23 @@ CREATE TABLE IF NOT EXISTS nines_watch (
     txn_id TEXT PRIMARY KEY,
     seen_at TEXT NOT NULL,
     alerted_at TEXT
+);
+
+-- Device retention (COPPA 16 CFR 312.10; Mark, 24 Dec 2026): `prune`
+-- deletes a `<product>_device` row once it has had no activity for
+-- DEVICE_RETENTION_MONTHS. The activations those rows carried are added
+-- here per code id, so the count toward auto-revoke
+-- (`total_activations`) is the same before and after a purge: deleting
+-- a row frees a device slot and changes nothing else. A code id and a
+-- number; no device fingerprint, no date.
+CREATE TABLE IF NOT EXISTS bazibo_device_purged (
+    code_id TEXT PRIMARY KEY,
+    activations INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nines_device_purged (
+    code_id TEXT PRIMARY KEY,
+    activations INTEGER NOT NULL
 );
 """
 
@@ -715,7 +732,7 @@ BAZIBO_SHOWN = "shown"
 # to Bazibo, whose SQL is unchanged. The table name comes from this fixed
 # list only, never from input.
 UNLOCK_PRODUCTS = ("bazibo", "nines")
-_UNLOCK_TABLES = ("issuance", "device", "revoked", "watch")
+_UNLOCK_TABLES = ("issuance", "device", "revoked", "watch", "device_purged")
 
 
 def _tbl(product: str, kind: str) -> str:
@@ -976,11 +993,16 @@ def return_app_device(conn: sqlite3.Connection, row_id: int, day: str, product: 
 
 
 def total_activations(conn: sqlite3.Connection, code_id: str, product: str = "bazibo") -> int:
+    """Every activation of this code so far: its device rows, plus those
+    of rows the device retention purged (`purge_stale_devices`)."""
     row = conn.execute(
         f"SELECT COALESCE(SUM(activations), 0) AS n FROM {_tbl(product, 'device')} WHERE code_id = ?",
         (code_id,),
     ).fetchone()
-    return int(row["n"])
+    purged = conn.execute(
+        f"SELECT activations FROM {_tbl(product, 'device_purged')} WHERE code_id = ?", (code_id,)
+    ).fetchone()
+    return int(row["n"]) + (int(purged["activations"]) if purged is not None else 0)
 
 
 def count_app_devices(conn: sqlite3.Connection, code_id: str, app: str, product: str = "bazibo") -> int:
@@ -1020,6 +1042,60 @@ def forget_app_devices(
         sql += " AND id != ?"
         params.append(except_id)
     return int(conn.execute(sql, params).rowcount)
+
+
+# --- device retention (COPPA 16 CFR 312.10; Mark, 24 Dec 2026) --------------
+# A device row is deleted once it has had no activity for 24 months: its
+# last activity is `last_seen` (the last activation) or, for a forgotten
+# row, `forgotten_on` (a forgotten row is never touched again, so
+# `forgotten_on >= last_seen`). Dates are whole days ('YYYY-MM-DD'), so the
+# cutoff is a day too. A row last active exactly 24 months ago stays; one
+# day older goes. Applied by `netnl-admin prune` (retention.prune) to every
+# product in UNLOCK_PRODUCTS (Bazibo and Nines share these functions).
+#
+# What deleting a row can change: a device's place in its app's limit is
+# its rank among the code's counting rows by `id` (`app_device_rank`), so
+# removing a row only moves later devices up (a 409 `limit` may become
+# `ok`, never the reverse). Revocation lives in `<product>_revoked` and the
+# purchase in `<product>_issuance`; neither is touched. The count toward
+# auto-revoke is carried over into `<product>_device_purged`, so a purge
+# can neither postpone nor re-arm an automatic revocation.
+DEVICE_RETENTION_MONTHS = 24
+
+
+def device_retention_cutoff(today: date, months: int = DEVICE_RETENTION_MONTHS) -> str:
+    """The first day that is still kept: `today` minus `months` calendar
+    months, clamped to the end of a shorter month (29 Feb 2028 -> 28 Feb
+    2026). Rows whose last activity is before this day are deleted."""
+    total = today.year * 12 + (today.month - 1) - months
+    year, month = divmod(total, 12)
+    month += 1
+    next_first = date(year + (month == 12), month % 12 + 1, 1)
+    last_day = (next_first - date(year, month, 1)).days
+    return date(year, month, min(today.day, last_day)).isoformat()
+
+
+def purge_stale_devices(conn: sqlite3.Connection, today: date, product: str = "bazibo") -> int:
+    """Delete this product's device rows with no activity since
+    `device_retention_cutoff(today)`, carrying their activations over per
+    code id. Touches `<product>_device` and `<product>_device_purged`
+    only. Runs inside the caller's transaction; idempotent for the same
+    `today`. Returns the number of device rows deleted."""
+    cutoff = device_retention_cutoff(today)
+    t = _tbl(product, "device")
+    stale = "last_seen < ? AND (forgotten_on IS NULL OR forgotten_on < ?)"
+    per_code = conn.execute(
+        f"SELECT code_id, SUM(activations) AS n FROM {t} WHERE {stale} GROUP BY code_id",
+        (cutoff, cutoff),
+    ).fetchall()
+    for row in per_code:
+        conn.execute(
+            f"INSERT INTO {_tbl(product, 'device_purged')} (code_id, activations) VALUES (?, ?) "
+            "ON CONFLICT (code_id) DO UPDATE SET activations = activations + excluded.activations",
+            (row["code_id"], int(row["n"])),
+        )
+    cur = conn.execute(f"DELETE FROM {t} WHERE {stale}", (cutoff, cutoff))
+    return int(cur.rowcount) if cur.rowcount >= 0 else 0
 
 
 # --- codes for a store purchase (`netnl.bazibo_store`) ------------------------

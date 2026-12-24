@@ -301,6 +301,23 @@ limit SHALL live in process memory only. uvicorn's access log SHALL omit
 - THEN no log record and no database row contains the code, a device id or
   the client IP
 
+### Requirement: Device rows expire after 24 months without activity
+
+`netnl-admin prune` SHALL delete a `bazibo_device` (and `nines_device`) row
+whose last activity is more than 24 calendar months before the day of the
+run: `last_seen`, or `forgotten_on` for a forgotten row. A row last active
+exactly 24 months before SHALL be kept. The purge SHALL NOT touch the
+purchase, revocation or watch tables, and SHALL keep the count toward
+automatic revocation unchanged, so that deleting a row can only free a
+device's place in the limit.
+
+#### Scenario: An idle device frees its place
+
+- WHEN a code's only device slot is held by a device last seen more than
+  24 months ago and `prune` runs
+- THEN that row is deleted, the next new device on that code is accepted,
+  and the code's activation count is the same as before
+
 ### Requirement: An operator can forget a code's devices on request
 
 `netnl-admin bazibo forget-devices --code CODE [--device ID] [--dry-run]`

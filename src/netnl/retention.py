@@ -1,4 +1,4 @@
-"""Retention: prune expired requests and old audit records.
+"""Retention: prune expired requests, old audit records and stale device rows.
 
 Runs in a single `BEGIN IMMEDIATE` transaction. The append-only trigger on
 `audit` is dropped only for the duration of the audit-pruning delete and
@@ -153,6 +153,19 @@ def prune(conn: sqlite3.Connection, settings: Settings, now: datetime) -> dict:
         )
         issuance_deleted = cur.rowcount if cur.rowcount >= 0 else 0
 
+        # Device retention (COPPA 16 CFR 312.10; Mark, 24 Dec 2026): a
+        # Bazibo or Nines device row with no activity for
+        # store.DEVICE_RETENTION_MONTHS is deleted. Unconditional like the
+        # issuance delete above: the tables exist once `migrate` has run,
+        # and rows written while a product was configured must age out
+        # even after it is switched off. Whole-day dates (UTC), like
+        # `first_seen`/`last_seen`. See store.purge_stale_devices for why
+        # this can only ever free a device slot.
+        devices_deleted = {
+            product: store.purge_stale_devices(conn, now.date(), product)
+            for product in store.UNLOCK_PRODUCTS
+        }
+
         store.record_audit(
             conn,
             at=store.utcnow_iso(lambda: now),
@@ -165,6 +178,7 @@ def prune(conn: sqlite3.Connection, settings: Settings, now: datetime) -> dict:
                 + audit_deleted
                 + demo_deleted
                 + issuance_deleted
+                + sum(devices_deleted.values())
             ),
         )
         conn.execute("COMMIT")
@@ -187,4 +201,7 @@ def prune(conn: sqlite3.Connection, settings: Settings, now: datetime) -> dict:
         # openspec/changes/add-supporter-issuance: always present (0 if the
         # bridge was never used, or nothing has aged out yet).
         "issuance_deleted": issuance_deleted,
+        # Device retention: always present, 0 when nothing aged out.
+        "bazibo_devices_deleted": devices_deleted["bazibo"],
+        "nines_devices_deleted": devices_deleted["nines"],
     }

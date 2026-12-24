@@ -422,9 +422,12 @@ put the code in the fragment (`#unlock=`), which browsers never send to the
 web server, so it does not appear in the access logs of bazibo.nl or GitHub
 Pages; Bazibo still accepts the older `?unlock=` form. See design.md O6.
 
-(Operator notes behind that text: device rows and purchase rows are kept
-for as long as the code exists; there is no expiry, except on request:
-`netnl-admin bazibo forget-devices`, under "Operator commands". uvicorn's access log
+(Operator notes behind that text: purchase rows are kept for as long as
+the code exists. A device row is deleted by `netnl-admin prune` once it has
+had no activity for 24 months (`last_seen`, or `forgotten_on` for a
+forgotten row; COPPA 16 CFR 312.10 asks for a written retention period),
+and earlier on request: `netnl-admin bazibo forget-devices`, under
+"Operator commands". See docs/reference/service.md, "Retention". uvicorn's access log
 skips `/bazibo/*`, and in the production topology its peer address is the
 cloudflared pod anyway. cloudflared at its default log level writes no
 per-request lines.)
@@ -585,7 +588,8 @@ rows. Because a device's place in the limit follows insertion order,
 forgetting devices frees their places, and it lowers the count toward
 automatic revocation too: a code that reaches `NETNL_BAZIBO_AUTO_REVOKE_AT`
 (100) distinct devices again after a forget is revoked again, even one you
-unrevoked by hand before. An invalid code, a code with no
+unrevoked by hand before. (The 24-month retention purge in `prune` is
+different: it keeps that count, so it never revokes a code again.) An invalid code, a code with no
 purchase and no devices, or a `--device` not recorded for that code exits 1
 and deletes nothing. The code is printed masked to its last 4 characters;
 passing it on the command line keeps it in the shell history of the machine

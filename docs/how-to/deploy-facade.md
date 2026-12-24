@@ -262,7 +262,8 @@ port is *not* reachable — the facade must be the only public path in.
 
 ## 6. Schedule `prune`
 
-Retention (expired results, stale `reserving` rows, old audit records) is
+Retention (expired results, stale `reserving` rows, old audit records,
+Bazibo/Nines device rows idle for 24 months) is
 applied by `netnl-admin prune`, run on a schedule — never as an
 in-process thread (see design.md, "Tenancy and identity"). The compose
 file defines it as a `prune` profile so it does not start with `up`:
