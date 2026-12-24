@@ -247,6 +247,11 @@ def _count_device(
         row_id = store.return_app_device(conn, row["id"], today, product)
     else:
         row_id = store.insert_app_device(conn, code_id, hashed, today, app, product)
+        # Device retention: a new row may be a device whose row was purged;
+        # it takes one off the code's carry, so the count does not grow
+        # (see store, "device retention").
+        if store.take_purged_activation(conn, code_id, product):
+            return "ok", row_id
     # Exactly at the crossing, not `>=`: a code an operator has unrevoked
     # (`netnl-admin bazibo unrevoke`) stays unrevoked; new devices beyond
     # the limit still get 409. Every activation adds exactly one.

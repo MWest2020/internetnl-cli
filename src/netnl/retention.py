@@ -159,8 +159,8 @@ def prune(conn: sqlite3.Connection, settings: Settings, now: datetime) -> dict:
         # issuance delete above: the tables exist once `migrate` has run,
         # and rows written while a product was configured must age out
         # even after it is switched off. Whole-day dates (UTC), like
-        # `first_seen`/`last_seen`. See store.purge_stale_devices for why
-        # this can only ever free a device slot.
+        # `first_seen`/`last_seen`. See store, "device retention", for what
+        # a purge does to the device limit and the auto-revoke count.
         devices_deleted = {
             product: store.purge_stale_devices(conn, now.date(), product)
             for product in store.UNLOCK_PRODUCTS

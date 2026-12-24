@@ -308,8 +308,10 @@ whose last activity is more than 24 calendar months before the day of the
 run: `last_seen`, or `forgotten_on` for a forgotten row. A row last active
 exactly 24 months before SHALL be kept. The purge SHALL NOT touch the
 purchase, revocation or watch tables, and SHALL keep the count toward
-automatic revocation unchanged, so that deleting a row can only free a
-device's place in the limit.
+automatic revocation unchanged: the purged activations are carried per
+code id, and a new device row on a code with a carry SHALL take one off it
+instead of adding one. A purged device that activates again is a new
+device and joins the end of its app's queue.
 
 #### Scenario: An idle device frees its place
 

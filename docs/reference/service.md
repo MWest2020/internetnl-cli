@@ -157,12 +157,21 @@ only the prune pass's own retention window removes rows.
 A device row's last activity is its `last_seen` date (the last activation
 of that device id for that code), or for a forgotten row its `forgotten_on`
 date. A row last active exactly 24 calendar months ago is kept; one day
-older is deleted. Deleting a device row only frees that device's place in
-the code's limit: the purchase (`*_issuance`), any revocation (`*_revoked`)
-and the count toward automatic revocation stay as they were (the purged
-rows' activations are kept per code id in `*_device_purged`, a code id and
-a number, no device data). A device that comes back after that is counted
-as a new device.
+older is deleted. The purchase (`*_issuance`) and any revocation
+(`*_revoked`) stay. The count toward automatic revocation stays too: the
+purged rows' activations are kept per code id in `*_device_purged` (a code
+id and a number, no device data), and a new device on that code takes one
+off that number instead of adding to the count. So a purge never brings
+an automatic revocation closer. A full forget of a code's devices
+(`forget-devices` without `--device`) clears that number as well.
+
+A device whose row was purged and that activates again (it lost its
+storage and the code was entered again) is counted as a new device and
+joins the end of its app's queue. Usually its old place is free for it.
+If that app's places have all been taken by later devices in the meantime,
+it gets `limit`, where it would have been accepted had its row been kept:
+the row is gone, so it cannot be recognised. The parent then frees a place
+by forgetting a device, or mails hallo@bazibo.nl.
 
 Fetch your results before the window closes. The facade stores what the
 upstream instance returned; it is not an archive.
