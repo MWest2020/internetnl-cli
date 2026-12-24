@@ -729,16 +729,21 @@ def test_no_purchase_token_or_key_in_logs_or_db(sc, stores, caplog, store_env):
 
 def test_all_apps_lines_in_five_languages():
     lines = dict(mail_mod.all_apps_lines((("bazibo", 10, 3), ("zirabo", 10, 3))))
-    assert lines["nl"] == ("Werkt op 10 apparaten in Bazibo. In onze andere apps, zoals Cortibo, "
+    assert lines["nl"] == ("Werkt op 10 apparaten in Bazibo. In onze andere apps "
                            "op 3 apparaten per app. Je kunt oude apparaten zelf weghalen. "
-                           "Welke apps de code nemen: westerweel.work/code/")
+                           "Deze code werkt in meerdere apps van ons. Zie welke: westerweel.work/code/")
     assert lines["en"].startswith("Works on 10 devices in Bazibo.")
-    assert lines["en"].endswith("Which apps take the code: westerweel.work/en/code/")
+    assert lines["en"].endswith("This code works in several of our apps. See which ones: westerweel.work/en/code/")
     assert set(lines) == {"nl", "en", "de", "fr", "es"}
     for lang in ("de", "fr", "es"):
         assert lines[lang].endswith("westerweel.work/en/code/"), lang
+    # Mark, 24 Dec 2026: "Niet 1 app noemen": only the code's home app, never another app as an example
+    for lang, text in lines.items():
+        for other in ("Cortibo", "Zirabo", "Nines", "Attago"):
+            assert other not in text, (lang, other)
     mirror = dict(mail_mod.all_apps_lines((("bazibo", 10, 3), ("zirabo", 10, 3)), home="zirabo"))
-    assert mirror["nl"].startswith("Werkt op 10 apparaten in Cortibo. In onze andere apps, zoals Bazibo, op 3")
+    assert mirror["nl"].startswith("Werkt op 10 apparaten in Cortibo. In onze andere apps op 3")
+    assert "Bazibo" not in mirror["nl"]
     assert mail_mod.all_apps_lines((("nines", 5, 5),), home="nines") == []
 
 

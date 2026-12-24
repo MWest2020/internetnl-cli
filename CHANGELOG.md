@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The one-code line in the code mail and on the claim page names no single app (Mark, 24 Dec 2026:
+  "Niet 1 app noemen"): "... In onze andere apps op 3 apparaten per app. ... Deze code werkt in
+  meerdere apps van ons. Zie welke: westerweel.work/code/" (five languages; switch still off).
 - The one-code line in the code mail and on the claim page (behind `NETNL_BAZIBO_MAIL_ALL_APPS`, still off)
   ends with where to read which apps take the code: westerweel.work/code/ (EN /en/code/), as plain
   text (Mark, 23 Dec 2026). Zirabo is named Cortibo there (renamed 18 Dec 2026; the app id stays `zirabo`).
