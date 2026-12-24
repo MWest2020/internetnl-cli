@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The one-code line in the code mail and on the claim page no longer says "Je kunt oude apparaten zelf
+  weghalen" (forgetting devices, `apparaten-vergeten`, is off for players in Bazibo and Cortibo). In
+  its place, in all five languages: "Zijn alle apparaten al in gebruik? Mail naar hallo@bazibo.nl, dan
+  helpen we je."
+
 ### Added
 
 - The one-code line in the code mail and on the claim page names no single app (Mark, 24 Dec 2026:

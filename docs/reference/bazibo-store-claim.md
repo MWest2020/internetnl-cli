@@ -31,8 +31,10 @@ only behind their `'test'` flags.
   choices are "all other devices" and "this device".
 
 Wording, per app (apps, mail, claim page, site): "Werkt op 10 apparaten in Bazibo. In onze andere
-apps op 3 apparaten per app. Je kunt oude apparaten zelf weghalen." No other app is named as an
-example (Mark, 24 Dec 2026: "Niet 1 app noemen"). In another app with a Bazibo code: "Deze
+apps op 3 apparaten per app. Zijn alle apparaten al in gebruik? Mail naar hallo@bazibo.nl, dan helpen
+we je." No other app is named as an example (Mark, 24 Dec 2026: "Niet 1 app noemen"). The lines do
+not promise that parents can remove old devices themselves: the apps' forget screen
+(`apparaten-vergeten`) is off for players, so they name where to get help instead. In another app with a Bazibo code: "Deze
 Bazibo-code werkt op 3 apparaten in Cortibo." The issuer's mail and claim page carry the first line
 in NL/EN/DE/FR/ES with `NETNL_BAZIBO_MAIL_ALL_APPS=1` (`mail.all_apps_lines`). Each line ends with
 "Deze code werkt in meerdere apps van ons. Zie welke: westerweel.work/code/" as plain text (English
