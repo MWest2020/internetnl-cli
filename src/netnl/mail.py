@@ -344,12 +344,15 @@ _BAZIBO_HTML_TEMPLATE = """\
 # the claim page while `NETNL_BAZIBO_MAIL_ALL_APPS=1`, in the five languages
 # Bazibo speaks. `{home}`: the code's home app; numbers from the settings.
 # No other app is named as an example (Mark, 24 Dec 2026: "Niet 1 app noemen").
+# No promise that parents can remove old devices themselves: forgetting devices
+# (`apparaten-vergeten`) is off for players in Bazibo and Cortibo; the line says
+# where to get help instead (24 Dec 2026).
 _ALL_APPS_LINES = (
-    ("nl", "Werkt op {home_limit} apparaten in {home}. In onze andere apps op {other_limit} apparaten per app. Je kunt oude apparaten zelf weghalen."),
-    ("en", "Works on {home_limit} devices in {home}. In our other apps, on {other_limit} devices per app. You can remove old devices yourself."),
-    ("de", "Funktioniert auf {home_limit} Geräten in {home}. In unseren anderen Apps auf {other_limit} Geräten pro App. Alte Geräte kannst du selbst entfernen."),
-    ("fr", "Fonctionne sur {home_limit} appareils dans {home}. Dans nos autres apps, sur {other_limit} appareils par app. Vous pouvez retirer vous-même les anciens appareils."),
-    ("es", "Funciona en {home_limit} dispositivos en {home}. En nuestras otras apps, en {other_limit} dispositivos por app. Puedes quitar tú mismo los dispositivos antiguos."),
+    ("nl", "Werkt op {home_limit} apparaten in {home}. In onze andere apps op {other_limit} apparaten per app. Zijn alle apparaten al in gebruik? Mail naar hallo@bazibo.nl, dan helpen we je."),
+    ("en", "Works on {home_limit} devices in {home}. In our other apps, on {other_limit} devices per app. All devices already in use? Email hallo@bazibo.nl and we'll help you."),
+    ("de", "Funktioniert auf {home_limit} Geräten in {home}. In unseren anderen Apps auf {other_limit} Geräten pro App. Sind schon alle Geräte belegt? Schreib uns an hallo@bazibo.nl, dann helfen wir dir."),
+    ("fr", "Fonctionne sur {home_limit} appareils dans {home}. Dans nos autres apps, sur {other_limit} appareils par app. Tous les appareils sont déjà utilisés\u00a0? Écrivez-nous à hallo@bazibo.nl et nous vous aiderons."),
+    ("es", "Funciona en {home_limit} dispositivos en {home}. En nuestras otras apps, en {other_limit} dispositivos por app. ¿Ya están en uso todos los dispositivos? Escríbenos a hallo@bazibo.nl y te ayudamos."),
 )
 # The code works in several of our apps, and which ones are on westerweel.work (Mark, 23 Dec 2026: "als mensen hun
 # code opzoeken dan ook vermelden dat het bij andere apps te gebruiken is? En daar een page voor maken op

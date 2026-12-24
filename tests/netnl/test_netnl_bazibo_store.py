@@ -730,7 +730,8 @@ def test_no_purchase_token_or_key_in_logs_or_db(sc, stores, caplog, store_env):
 def test_all_apps_lines_in_five_languages():
     lines = dict(mail_mod.all_apps_lines((("bazibo", 10, 3), ("zirabo", 10, 3))))
     assert lines["nl"] == ("Werkt op 10 apparaten in Bazibo. In onze andere apps "
-                           "op 3 apparaten per app. Je kunt oude apparaten zelf weghalen. "
+                           "op 3 apparaten per app. Zijn alle apparaten al in gebruik? Mail naar hallo@bazibo.nl, "
+                           "dan helpen we je. "
                            "Deze code werkt in meerdere apps van ons. Zie welke: westerweel.work/code/")
     assert lines["en"].startswith("Works on 10 devices in Bazibo.")
     assert lines["en"].endswith("This code works in several of our apps. See which ones: westerweel.work/en/code/")
@@ -741,6 +742,11 @@ def test_all_apps_lines_in_five_languages():
     for lang, text in lines.items():
         for other in ("Cortibo", "Zirabo", "Nines", "Attago"):
             assert other not in text, (lang, other)
+    # Forgetting devices is off for players (24 Dec 2026): no line promises it, each says where to get help
+    for lang, text in lines.items():
+        for promise in ("weghalen", "remove old devices", "entfernen", "retirer", "quitar"):
+            assert promise not in text, (lang, promise)
+        assert "hallo@bazibo.nl" in text, lang
     mirror = dict(mail_mod.all_apps_lines((("bazibo", 10, 3), ("zirabo", 10, 3)), home="zirabo"))
     assert mirror["nl"].startswith("Werkt op 10 apparaten in Cortibo. In onze andere apps op 3")
     assert "Bazibo" not in mirror["nl"]
@@ -757,7 +763,8 @@ def test_mail_carries_the_lines_only_with_the_switch():
     after = mail_mod.build_bazibo_mail(**kw, apps=lines)
     for _, text in lines:
         assert text in after.body
-    assert 'lang="de"' in after.html and "Alte Geräte kannst du selbst entfernen." in after.html
+    assert 'lang="de"' in after.html and "Sind schon alle Geräte belegt? Schreib uns an hallo@bazibo.nl" in after.html
+    assert "weghalen" not in after.body and "weghalen" not in after.html
     assert "westerweel.work/code/" in after.html and "westerweel.work/en/code/" in after.body
 
 
