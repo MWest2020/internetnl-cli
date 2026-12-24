@@ -31,9 +31,14 @@ only behind their `'test'` flags.
   choices are "all other devices" and "this device".
 
 Wording, per app (apps, mail, claim page, site): "Werkt op 10 apparaten in Bazibo. In onze andere
-apps, zoals Zirabo, op 3 apparaten per app. Je kunt oude apparaten zelf weghalen." In another app
-with a Bazibo code: "Deze Bazibo-code werkt op 3 apparaten in Zirabo." The issuer's mail and claim
-page carry the first line in NL/EN/DE/FR/ES with `NETNL_BAZIBO_MAIL_ALL_APPS=1` (`mail.all_apps_lines`). Each line ends with where to read which apps take the code, as plain text: "Welke apps de code nemen: westerweel.work/code/" (English /en/code/ for EN, DE, FR, ES; Mark, 23 Dec 2026). Zirabo is called Cortibo there since 18 Dec 2026 (`_APP_NAMES`; the app id stays `zirabo`).
+apps op 3 apparaten per app. Je kunt oude apparaten zelf weghalen." No other app is named as an
+example (Mark, 24 Dec 2026: "Niet 1 app noemen"). In another app with a Bazibo code: "Deze
+Bazibo-code werkt op 3 apparaten in Cortibo." The issuer's mail and claim page carry the first line
+in NL/EN/DE/FR/ES with `NETNL_BAZIBO_MAIL_ALL_APPS=1` (`mail.all_apps_lines`). Each line ends with
+"Deze code werkt in meerdere apps van ons. Zie welke: westerweel.work/code/" as plain text (English
+/en/code/ for EN, DE, FR, ES; Mark, 23 and 24 Dec 2026: "Deze code werkt bij meerdere apps, zie
+link"). Mail and claim page are outside the apps, so the address may be named there. The code's home
+app is named by `_APP_NAMES` (Zirabo is called Cortibo since 18 Dec 2026; the app id stays `zirabo`).
 
 ## API (`https://api.westerweel.work`)
 
