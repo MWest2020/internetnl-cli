@@ -11,9 +11,12 @@ All notable changes to this project are documented here. The format follows
 - Device retention (COPPA 16 CFR 312.10, Mark 24 Dec 2026): `netnl-admin prune` deletes a
   `bazibo_device` or `nines_device` row once it has had no activity for 24 months (`last_seen`, or
   `forgotten_on` for a forgotten row; whole days; exactly 24 months is kept). The prune CronJob
-  already runs it. Deleting a row only frees a device slot: purchases, revocations and the count
-  toward auto-revoke stay (the purged activations are kept per code id in the new
-  `bazibo_device_purged` / `nines_device_purged`). `prune` prints `bazibo device rows pruned: N`
+  already runs it. Purchases, revocations and the count toward auto-revoke stay (the purged
+  activations are kept per code id in the new `bazibo_device_purged` / `nines_device_purged`;
+  a new device on that code takes one off it, so a purged device that comes back never moves the
+  code toward auto-revoke). A purged device that comes back joins the end of its app's queue, so if
+  later devices have filled that app's places it gets `limit` (docs/reference/service.md). A full
+  `forget-devices` also clears the code's carry. `prune` prints `bazibo device rows pruned: N`
   (and the Nines line) when that product is configured.
 
 ### Changed

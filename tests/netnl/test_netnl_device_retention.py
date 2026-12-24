@@ -1,7 +1,8 @@
 """Device retention (COPPA 16 CFR 312.10; Mark, 24 Dec 2026): a Bazibo or
 Nines device row with no activity for 24 months is deleted by `netnl-admin
-prune`. Deleting a row only ever frees a device slot: the purchase, any
-revocation and the count toward auto-revoke stay as they were.
+prune`. The purchase, any revocation and the count toward auto-revoke stay
+as they were; a purged device that comes back never moves its code toward
+auto-revoke.
 """
 
 from __future__ import annotations
@@ -190,3 +191,49 @@ def test_admin_prune_prints_the_device_line_when_bazibo_is_configured(bazibo_env
     assert admin.main(["prune"], stdout=out, env=bazibo_env) == 0
     assert "bazibo device rows pruned: 0" in out.getvalue()
     assert "nines device rows" not in out.getvalue()
+
+
+# --- follow-up to #36: a purged device coming back; full forget ---------------
+
+
+def test_a_purged_device_that_comes_back_never_crosses_auto_revoke(bazibo_env):
+    # The app activates once per code, so an active device's row is purged
+    # 24 months after the code was entered. Lost storage + the code again =
+    # a new row; it must not push a code at threshold - 1 over.
+    settings, bz = _bz(bazibo_env, NETNL_BAZIBO_DEVICE_LIMIT="2", NETNL_BAZIBO_AUTO_REVOKE_AT="3")
+    c = store.connect(settings.db)
+    store.migrate(c)
+    code_id = "ab" * 10
+    rec = lambda n, day: bazibo_activation.record_activation(  # noqa: E731
+        c, bz, code_id, bytes.fromhex(_device(n)), _at(day)).status
+    assert [rec(n, "2024-01-10") for n in (1, 2)] == ["ok", "ok"]  # threshold - 1
+    assert retention.prune(c, settings, NOW)["bazibo_devices_deleted"] == 2
+    assert store.total_activations(c, code_id) == 2
+    assert rec(11, "2026-12-24") == "ok"  # device 1 again, under a new id
+    assert store.bazibo_revocation(c, code_id) is None
+    assert store.total_activations(c, code_id) == 2
+    assert _dump(c, "bazibo_device_purged") == [(code_id, 1)]
+    assert rec(12, "2026-12-24") == "ok"  # takes the last one; the carry row goes
+    assert _dump(c, "bazibo_device_purged") == []
+    # With the carry used up, a further new device counts as before.
+    assert rec(13, "2026-12-24") == "revoked"
+    c.close()
+
+
+def test_take_purged_activation_without_a_carry_is_a_no_op(conn):
+    assert store.take_purged_activation(conn, "aa" * 10) is False
+    assert _dump(conn, "bazibo_device_purged") == []
+
+
+def test_forgetting_all_devices_clears_the_carry_one_device_does_not(conn):
+    code_id = "aa" * 10
+    _add(conn, "bazibo", code_id, 1, "2020-01-01", activations=2)
+    _add(conn, "bazibo", "bb" * 10, 2, "2020-01-01")
+    assert store.purge_stale_devices(conn, TODAY) == 2
+    _add(conn, "bazibo", code_id, 3, "2026-12-24")
+    assert store.delete_bazibo_device_rows(conn, code_id, "h3") == 1
+    assert _dump(conn, "bazibo_device_purged") == [(code_id, 2), ("bb" * 10, 1)]
+    _add(conn, "bazibo", code_id, 4, "2026-12-24")
+    assert store.delete_bazibo_device_rows(conn, code_id) == 1
+    assert _dump(conn, "bazibo_device_purged") == [("bb" * 10, 1)]  # another code's carry stays
+    assert store.total_activations(conn, code_id) == 0

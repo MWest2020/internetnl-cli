@@ -937,9 +937,12 @@ def delete_bazibo_device_rows(
     """`netnl-admin bazibo forget-devices`: delete a code's device rows (or
     the one with `device_hash`) and nothing else. `bazibo_issuance` and
     `bazibo_revoked` are not touched, so the code stays valid (or revoked)
-    and a later activation counts as a new device."""
+    and a later activation counts as a new device. Forgetting all devices
+    also clears the code's retention carry (`<product>_device_purged`), so
+    the count toward auto-revoke starts again as after any full forget."""
     if device_hash is None:
         cur = conn.execute(f"DELETE FROM {_tbl(product, 'device')} WHERE code_id = ?", (code_id,))
+        conn.execute(f"DELETE FROM {_tbl(product, 'device_purged')} WHERE code_id = ?", (code_id,))
     else:
         cur = conn.execute(
             f"DELETE FROM {_tbl(product, 'device')} WHERE code_id = ? AND device_hash = ?",
@@ -1053,13 +1056,30 @@ def forget_app_devices(
 # day older goes. Applied by `netnl-admin prune` (retention.prune) to every
 # product in UNLOCK_PRODUCTS (Bazibo and Nines share these functions).
 #
-# What deleting a row can change: a device's place in its app's limit is
-# its rank among the code's counting rows by `id` (`app_device_rank`), so
-# removing a row only moves later devices up (a 409 `limit` may become
-# `ok`, never the reverse). Revocation lives in `<product>_revoked` and the
-# purchase in `<product>_issuance`; neither is touched. The count toward
-# auto-revoke is carried over into `<product>_device_purged`, so a purge
-# can neither postpone nor re-arm an automatic revocation.
+# What deleting a row changes. Revocation lives in `<product>_revoked` and
+# the purchase in `<product>_issuance`; neither is touched.
+#
+# Auto-revoke: the purged rows' activations are carried over into
+# `<product>_device_purged`, so the count toward auto-revoke is the same
+# after a purge. A device whose row was purged and that activates again
+# (an app activates once per code, so this is a device that lost its
+# storage and had the code entered again) comes back as a new row, which
+# would add one activation where its old row would only have been touched;
+# so a new row takes one off the carry instead (`take_purged_activation`)
+# and the count does not grow. The price: while a code has a carry, new
+# devices do not move it toward auto-revoke either, at most as many as the
+# carry holds. A purge therefore never brings an automatic revocation
+# closer, nor re-arms one for a code an operator unrevoked.
+#
+# Device limit: a device's place is its rank among the code's counting
+# rows in its app by `id` (`app_device_rank`). Removing a row moves the
+# later devices up (a 409 `limit` may become `ok`). But a purged device
+# that comes back is a new row and joins the end of the queue: if its app's
+# slots have filled up in the meantime it gets `limit` where its old row
+# would have got `ok`. The row is gone, so it cannot be recognised; the
+# parent can free a slot (forget a device, or mail hallo@bazibo.nl). This
+# needs a device idle for 24 months, its storage lost, and the slots of
+# that app full of devices that came later.
 DEVICE_RETENTION_MONTHS = 24
 
 
@@ -1096,6 +1116,21 @@ def purge_stale_devices(conn: sqlite3.Connection, today: date, product: str = "b
         )
     cur = conn.execute(f"DELETE FROM {t} WHERE {stale}", (cutoff, cutoff))
     return int(cur.rowcount) if cur.rowcount >= 0 else 0
+
+
+def take_purged_activation(conn: sqlite3.Connection, code_id: str, product: str = "bazibo") -> bool:
+    """A new device row for this code: if the code has a retention carry,
+    take one activation off it (the device may be one whose row was
+    purged) and return True; the new row's own activation then replaces
+    it, so `total_activations` does not grow. False without a carry."""
+    t = _tbl(product, "device_purged")
+    cur = conn.execute(
+        f"UPDATE {t} SET activations = activations - 1 WHERE code_id = ? AND activations > 0", (code_id,)
+    )
+    if cur.rowcount <= 0:
+        return False
+    conn.execute(f"DELETE FROM {t} WHERE code_id = ? AND activations <= 0", (code_id,))
+    return True
 
 
 # --- codes for a store purchase (`netnl.bazibo_store`) ------------------------

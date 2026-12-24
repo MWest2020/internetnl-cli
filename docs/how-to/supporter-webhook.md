@@ -588,8 +588,10 @@ rows. Because a device's place in the limit follows insertion order,
 forgetting devices frees their places, and it lowers the count toward
 automatic revocation too: a code that reaches `NETNL_BAZIBO_AUTO_REVOKE_AT`
 (100) distinct devices again after a forget is revoked again, even one you
-unrevoked by hand before. (The 24-month retention purge in `prune` is
-different: it keeps that count, so it never revokes a code again.) An invalid code, a code with no
+unrevoked by hand before. A forget of all devices also clears the
+activations the retention purge carried for that code. (The 24-month
+retention purge in `prune` itself is different: it keeps that count, so it
+never revokes a code again.) An invalid code, a code with no
 purchase and no devices, or a `--device` not recorded for that code exits 1
 and deletes nothing. The code is printed masked to its last 4 characters;
 passing it on the command line keeps it in the shell history of the machine
