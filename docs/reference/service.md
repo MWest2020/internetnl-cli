@@ -146,12 +146,23 @@ is noticed, and you are not refused on stale bookkeeping.
 | Tenant results | 7 days | `NETNL_RESULT_RETENTION_DAYS` |
 | Anonymous-page results | 24 hours | `NETNL_DEMO_RETENTION_HOURS` |
 | Audit records | 90 days | `NETNL_AUDIT_RETENTION_DAYS` |
+| Bazibo/Nines device rows (`bazibo_device`, `nines_device`) | 24 months without activity | fixed: `store.DEVICE_RETENTION_MONTHS` |
 
 Windows are applied by `netnl-admin prune`, which runs on a cron; the cron
 cadence is what actually bounds these in practice (see
 [deploy-facade.md](../how-to/deploy-facade.md#6-schedule-prune)). The audit
 trail is append-only — a database trigger refuses `UPDATE` and `DELETE`, so
 only the prune pass's own retention window removes rows.
+
+A device row's last activity is its `last_seen` date (the last activation
+of that device id for that code), or for a forgotten row its `forgotten_on`
+date. A row last active exactly 24 calendar months ago is kept; one day
+older is deleted. Deleting a device row only frees that device's place in
+the code's limit: the purchase (`*_issuance`), any revocation (`*_revoked`)
+and the count toward automatic revocation stay as they were (the purged
+rows' activations are kept per code id in `*_device_purged`, a code id and
+a number, no device data). A device that comes back after that is counted
+as a new device.
 
 Fetch your results before the window closes. The facade stores what the
 upstream instance returned; it is not an archive.

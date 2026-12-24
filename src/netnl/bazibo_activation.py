@@ -14,7 +14,9 @@ the code is revoked for every device.
 
 What is kept (`bazibo_device`): the code id, an HMAC-SHA256 of the device
 id under the server secret `NETNL_BAZIBO_DEVICE_SALT`, and the first- and
-last-seen *dates*. Nothing else: no IP, no user agent, no email. The
+last-seen *dates*. Nothing else: no IP, no user agent, no email. A row
+with no activity for 24 months is deleted by `netnl-admin prune`
+(`store.purge_stale_devices`). The
 per-IP rate limit lives in process memory only and is never persisted.
 Nothing about this route's input (code, device id, IP) is ever logged;
 only a code id, and only when it crosses the device limit or is revoked.

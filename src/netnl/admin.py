@@ -230,6 +230,12 @@ def _prune(conn, settings, now: datetime, stdout: IO[str]) -> int:
     # unconditionally in retention.py — see that module's comment).
     if settings.supporter is not None:
         print(f"supporter issuance records pruned: {counts['issuance_deleted']}", file=stdout)
+    # Device retention: printed when the product is configured or rows went,
+    # so an operator without Bazibo/Nines sees the output of before.
+    for product, configured in (("bazibo", settings.bazibo), ("nines", settings.nines)):
+        n = counts[f"{product}_devices_deleted"]
+        if configured is not None or n:
+            print(f"{product} device rows pruned: {n}", file=stdout)
     return 0
 
 
