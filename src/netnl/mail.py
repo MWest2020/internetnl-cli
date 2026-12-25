@@ -265,6 +265,8 @@ Of vul de code zelf in bij Bazibo:
   {code}
 
 De code werkt in alle browsers van je gezin (tot {device_limit} apparaten) en in de Android-app vanaf versie 1.17 (Instellingen › Al een code?), niet in de iPhone- en iPad-app. Hij wordt op het apparaat zelf bewaard en je kunt hem altijd opnieuw invoeren vanuit deze mail.
+
+Staat deze mail op het apparaat waarop gespeeld wordt? Tik dan op de link, of houd de code ingedrukt, tik op Kopiëren en plak hem in Bazibo bij Instellingen › Ik heb een code. Scannen in de app kan alleen op Android.
 {apps_nl}
 Veel speelplezier!
 Mark, Bazibo
@@ -288,6 +290,8 @@ Or enter the code in Bazibo yourself:
   {code}
 
 The code works in every browser of your family (up to {device_limit} devices) and in the Android app from version 1.17 (Settings › Already have a code?), not in the iPhone and iPad app. It is kept on the device itself, and you can always enter it again from this mail.
+
+Is this email on the device your child plays on? Tap the link, or press and hold the code, tap Copy, and paste it into Bazibo under Settings › I have a code. Scanning in the app only works on Android.
 {apps_rest}
 Have fun playing!
 Mark, Bazibo
@@ -322,11 +326,13 @@ _BAZIBO_HTML_TEMPLATE = """\
             <p style="margin:0 0 16px 0; font-size:13px; line-height:1.5;">Werkt die niet? <a href="{link_pages}" style="color:#2f7d4f;">Gebruik deze link</a>. Of scan de QR-code, of vul de code zelf in:</p>
             <p style="margin:0 0 16px 0; text-align:center;"><img src="cid:{qr_cid}" width="200" height="200" alt="QR-code met je Bazibo-link" style="display:inline-block; width:200px; height:200px;"></p>
             <div style="margin:0 0 16px 0; padding:12px 14px; background-color:#f4f1ea; border-radius:6px; font-family:'SFMono-Regular', Consolas, Menlo, monospace; font-size:13px; word-break:break-all;">{code}</div>
-            <p style="margin:0 0 24px 0; font-size:13px; line-height:1.5; color:#555555;">De code werkt in alle browsers van je gezin (tot {device_limit} apparaten) en in de Android-app vanaf versie 1.17 (Instellingen › Al een code?), niet in de iPhone- en iPad-app. Hij wordt op het apparaat zelf bewaard en je kunt hem altijd opnieuw invoeren vanuit deze mail.</p>{apps_nl_html}
+            <p style="margin:0 0 24px 0; font-size:13px; line-height:1.5; color:#555555;">De code werkt in alle browsers van je gezin (tot {device_limit} apparaten) en in de Android-app vanaf versie 1.17 (Instellingen › Al een code?), niet in de iPhone- en iPad-app. Hij wordt op het apparaat zelf bewaard en je kunt hem altijd opnieuw invoeren vanuit deze mail.</p>
+            <p style="margin:0 0 24px 0; font-size:13px; line-height:1.5; color:#555555;">Staat deze mail op het apparaat waarop gespeeld wordt? Tik dan op de link, of houd de code ingedrukt, tik op Kopiëren en plak hem in Bazibo bij Instellingen › Ik heb een code. Scannen in de app kan alleen op Android.</p>{apps_nl_html}
             <hr style="border:none; border-top:1px solid #eadfcf; margin:0 0 24px 0;">
             <h1 lang="en" style="margin:0 0 12px 0; font-size:20px;">Thank you!</h1>
             <p lang="en" style="margin:0 0 16px 0; font-size:15px; line-height:1.5;">{thanks_en} Open <a href="{link}" style="color:#2f7d4f;">this link</a> on the device your child plays on (or <a href="{link_pages}" style="color:#2f7d4f;">this one</a> if the first does not work), scan the QR code above, or enter the code above in Bazibo yourself.</p>
-            <p lang="en" style="margin:0 0 16px 0; font-size:13px; line-height:1.5; color:#555555;">The code works in every browser of your family (up to {device_limit} devices) and in the Android app from version 1.17 (Settings › Already have a code?), not in the iPhone and iPad app. It is kept on the device itself, and you can always enter it again from this mail.</p>{apps_rest_html}
+            <p lang="en" style="margin:0 0 16px 0; font-size:13px; line-height:1.5; color:#555555;">The code works in every browser of your family (up to {device_limit} devices) and in the Android app from version 1.17 (Settings › Already have a code?), not in the iPhone and iPad app. It is kept on the device itself, and you can always enter it again from this mail.</p>
+            <p lang="en" style="margin:0 0 16px 0; font-size:13px; line-height:1.5; color:#555555;">Is this email on the device your child plays on? Tap the link, or press and hold the code, tap Copy, and paste it into Bazibo under Settings › I have a code. Scanning in the app only works on Android.</p>{apps_rest_html}
             <p style="margin:0; font-size:14px;">Veel speelplezier! / Have fun playing!<br>Mark, Bazibo</p>
           </td>
         </tr>
