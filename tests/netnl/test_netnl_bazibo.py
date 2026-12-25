@@ -467,6 +467,10 @@ def test_mail_content_links_code_qr_and_no_remote_resources(bz_client, recording
         assert "in de Android-app vanaf versie 1.17" in part and "niet in de iPhone- en iPad-app" in part
         assert "in the Android app from version 1.17" in part and "not in the iPhone and iPad app" in part
         assert "Instellingen › Al een code?" in part and "Settings › Already have a code?" in part
+        # an iPad or iPhone has no scanner in the app (customer mail of 25 Dec 2026): copy and paste, or tap the link
+        assert "houd de code ingedrukt, tik op Kopiëren en plak hem in Bazibo bij Instellingen › Ik heb een code" in part
+        assert "press and hold the code, tap Copy, and paste it into Bazibo under Settings › I have a code" in part
+        assert "Scannen in de app kan alleen op Android." in part and "Scanning in the app only works on Android." in part
     assert m.html is not None and f'href="https://bazibo.nl/#unlock={code}"' in m.html
     assert len(m.inline_images) == 1
     image = m.inline_images[0]

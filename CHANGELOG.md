@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Bazibo code mail (text and HTML, nl and en): one line for a parent whose mail is on the device the child plays on,
+  e.g. an iPad with no scanner in the app (a customer's mail of 25 Dec 2026): tap the link, or press and hold the code,
+  Copy, and paste it into Bazibo under Settings › I have a code; scanning in the app only works on Android.
 - Device retention (COPPA 16 CFR 312.10, Mark 24 Dec 2026): `netnl-admin prune` deletes a
   `bazibo_device` or `nines_device` row once it has had no activity for 24 months (`last_seen`, or
   `forgotten_on` for a forgotten row; whole days; exactly 24 months is kept). The prune CronJob
